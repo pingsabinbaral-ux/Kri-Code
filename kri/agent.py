@@ -1,4 +1,5 @@
 import json
+from .context import compact_in_place, estimate_tokens, over_threshold
 from .llm import LLM
 from .tools import Registry, platform_hint
 
@@ -43,6 +44,16 @@ class Agent:
         ]
 
     def run(self, user_input: str) -> str:
+        # Auto-compact if adding this request would push us over the limit.
+        # The compaction happens BEFORE the user message is appended, so the
+        # current request is never inside the compacted region.
+        projected = self.messages + [{"role": "user", "content": user_input}]
+        if over_threshold(projected):
+            before = estimate_tokens(self.messages)
+            compact_in_place(self.messages)
+            after = estimate_tokens(self.messages)
+            print(f"(auto-compacted: {before} -> {after} tokens)")
+
         self.messages.append({"role": "user", "content": user_input})
 
         for _ in range(MAX_TURNS):
@@ -53,7 +64,6 @@ class Agent:
                 self.messages.append({"role": "assistant", "content": content})
                 return content
 
-            # Record the assistant's request to call tools.
             self.messages.append({
                 "role": "assistant",
                 "content": msg.content or "",
@@ -70,7 +80,6 @@ class Agent:
                 ],
             })
 
-            # Execute each call and append its result.
             for call in msg.tool_calls:
                 try:
                     args = json.loads(call.function.arguments or "{}")

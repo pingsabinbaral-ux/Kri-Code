@@ -15,15 +15,16 @@ small so you can understand every line and extend it with your own tools.
 - A CLI that operates on the **current working directory**, so you run
   it from inside whatever project you want it to work on.
 - Persisted sessions — quit and come back where you left off.
+- Context compaction — long sessions keep working.
 
 ## Scope
 
 Kri is built in small, readable steps. Today it ships six tools
 (`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
-`edit_file`), a permission gate for writes and shell commands, and
-persisted sessions that auto-resume. Hardening, skills, and UX polish
-are planned as incremental additions — each one small enough to read
-before it lands.
+`edit_file`), a permission gate for writes and shell commands, persisted
+sessions, and context compaction. Hardening, skills, and UX polish are
+planned as incremental additions — each one small enough to read before
+it lands.
 
 ## Requirements
 
@@ -31,6 +32,8 @@ before it lands.
 - An API key for any **OpenAI-compatible** chat endpoint
   (hosted providers, local servers, or a gateway — anything that speaks
   the `/v1/chat/completions` protocol).
+- Optional: `tiktoken` for accurate token counting. Without it, Kri
+  estimates tokens as `chars // 4`.
 
 ## Install
 
@@ -83,6 +86,17 @@ pip install -e .
 
 Then run `kri` from inside that activated environment.
 
+### Optional: accurate token counting
+
+Install `tiktoken` for exact token counts (otherwise Kri uses
+`chars // 4`, which is usually within 20%):
+
+```bash
+pip install tiktoken
+```
+
+This is optional; Kri works without it.
+
 ## Configure
 
 Kri reads configuration from environment variables, loaded from a
@@ -109,6 +123,7 @@ KRI_MODEL=your-model-id
 | `KRI_API_KEY` | yes | API key for your endpoint. |
 | `KRI_BASE_URL` | no | Base URL of an OpenAI-compatible API. Defaults to `https://api.openai.com/v1`. |
 | `KRI_MODEL` | no | Model ID served by that endpoint. Defaults to `gpt-4o-mini`. |
+| `KRI_CONTEXT_LIMIT` | no | Context size threshold for compaction (tokens). Defaults to `10000`. |
 
 `.env` is **never committed** — keep it out of git. `.env.example`
 stays in the repo as the template and documentation of the knobs.
@@ -143,7 +158,7 @@ Sessions are saved to `.kri/sessions/<id>.json` under the project root
 - **`/new`** (or `/reset`) — start a fresh session. The current one is
   saved first, so nothing is lost; you can `/resume` it later.
 - **`/sessions`** — list saved sessions: id, last-updated time, message
-  count. A `*` marks the current session.
+  count, estimated tokens. A `*` marks the current session.
 - **`/resume <id>`** — switch to a saved session. Accepts a prefix as
   long as it's unique (so `/resume 20251227` works if only one session
   starts with that date).
@@ -161,6 +176,55 @@ works.
 
 **Tip:** add `.kri/` to your project's `.gitignore`. The session files
 contain your conversation history.
+
+### Context management
+
+Long sessions accumulate tokens quickly — every tool result, every
+assistant message, every round trip. Kri keeps this under control with
+**compaction**.
+
+- **Token estimate.** Before each request, Kri estimates the total
+  token count of the message list (`tiktoken` if installed, otherwise
+  `chars // 4`).
+- **Automatic trigger.** If adding your new message would push the
+  total over `KRI_CONTEXT_LIMIT` (default **10,000 tokens**), Kri
+  compacts *before* appending your message. You'll see a line like
+  `(auto-compacted: 12400 -> 3100 tokens)`.
+- **Manual trigger.** `/compact` compacts immediately, printing before
+  and after token counts.
+- **What compaction does.**
+  - The **primary system prompt** is preserved verbatim.
+  - The **last 3 turns** (current task + previous two exchanges) are
+    kept verbatim.
+  - **Everything older** is replaced with a single `[Compacted context]`
+    system note that condenses each old turn to `U: <first 400 chars>` /
+    `A: <first 200 chars>` lines. Tool calls and tool results are
+    omitted — they dominate size and can be re-fetched if needed.
+  - If the result is still over the limit, Kri keeps fewer recent
+    turns, and as a last resort truncates tool results in the most
+    recent turn.
+  - If compaction runs multiple times, prior summary notes are carried
+    forward into the new summary — no accumulation, no lost history.
+- **What compaction never does.**
+  - Never touches the system prompt.
+  - Never drops the current user request (auto-compact happens *before*
+    your message is appended; manual `/compact` keeps at least the last
+    turn verbatim).
+  - Never runs mid-tool-call — compaction only happens at turn
+    boundaries.
+
+**Tuning the threshold.** Set `KRI_CONTEXT_LIMIT` in `.env` to match
+your model's context window minus a safety margin. Typical values:
+
+| Model family | Suggested `KRI_CONTEXT_LIMIT` |
+|---|---|
+| 8k context | 5000 |
+| 32k context | 20000 |
+| 128k context | 100000 |
+
+The default of 10,000 is deliberately conservative — it works on almost
+any model but compacts fairly often. If your model has a large window
+and you want to keep more history verbatim, raise it.
 
 ### Listing files
 
@@ -275,6 +339,7 @@ pointing at the platform-appropriate alternative.
 | `/exit`, `/quit` | Leave (saves the current session) |
 | `/new` | Start a fresh session (saves the current one first) |
 | `/reset` | Alias for `/new` |
+| `/compact` | Compact the current context, printing before/after tokens |
 | `/sessions` | List saved sessions (`*` marks the current one) |
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
@@ -317,6 +382,7 @@ kri-code/
     ├── config.py        env-driven configuration
     ├── llm.py           thin wrapper around the chat endpoint
     ├── session.py       session persistence (load/save/list/prune)
+    ├── context.py       token estimation + context compaction
     ├── tools.py         tool registry + read_file, list_dir, search,
     │                    run_shell, write_file, edit_file
     └── agent.py         the agent loop
@@ -347,7 +413,12 @@ Sessions are stored in `.kri/sessions/` relative to the project root
   one from a different project would be misleading.
 - **The agent and the session share the messages list.** `agent.messages`
   and `session.messages` are the same Python list, so appends in the
-  loop are immediately visible to `session.save()`.
+  loop are immediately visible to `session.save()`, and in-place
+  compaction persists correctly.
+- **Compaction is honest about what it loses.** The summary note says
+  tool details were omitted, so the model knows it might need to
+  re-fetch. The system prompt and the most recent turns are always kept
+  verbatim — a compaction is never allowed to drop the current task.
 
 ## License
 

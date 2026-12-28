@@ -2,6 +2,7 @@ from pathlib import Path
 
 from .agent import Agent, SYSTEM_PROMPT
 from .config import Config
+from .context import compact_in_place, estimate_tokens
 from .llm import LLM
 from .session import Session, SessionStore
 from .tools import (
@@ -27,7 +28,7 @@ def _build_agent(session: Session, llm: LLM, registry: Registry) -> Agent:
     """Construct an Agent whose `.messages` list *is* `session.messages`."""
     _ensure_system_prompt(session.messages)
     agent = Agent(llm, registry)
-    agent.messages = session.messages  # share the list — appends flow both ways
+    agent.messages = session.messages
     return agent
 
 
@@ -60,18 +61,21 @@ def main() -> None:
 
     print(f"Kri Code — {cfg.model} @ {cfg.base_url}")
     if resumed:
-        print(f"Resumed session {session.id} ({len(session.messages)} msgs). "
-              "Use /new to start fresh.")
+        print(
+            f"Resumed session {session.id} ({len(session.messages)} msgs, "
+            f"~{estimate_tokens(session.messages)} tokens). "
+            "Use /new to start fresh."
+        )
     else:
         print("New session.")
     print(
         "Type a message. "
         "/exit quits · /new starts a fresh session · /reset clears context · "
-        "/auto toggles approvals · /sessions lists · /resume <id> loads."
+        "/compact shrinks history · /auto toggles approvals · "
+        "/sessions lists · /resume <id> loads."
     )
 
     def save_if_content() -> None:
-        # Don't create a session file that has nothing but the system prompt.
         nonlocal session
         if len(session.messages) > 1:
             session = store.save(session)
@@ -96,6 +100,19 @@ def main() -> None:
             print(f"(approval prompts are now {state})")
             continue
 
+        if line == "/compact":
+            before = estimate_tokens(agent.messages)
+            did = compact_in_place(agent.messages)
+            after = estimate_tokens(agent.messages)
+            if did:
+                print(f"(compacted: {before} -> {after} tokens, "
+                      f"{len(agent.messages)} msgs)")
+                save_if_content()
+            else:
+                print(f"(already compact: {before} tokens, "
+                      f"{len(agent.messages)} msgs)")
+            continue
+
         if line in ("/new", "/reset"):
             save_if_content()
             session = store.new()
@@ -110,7 +127,9 @@ def main() -> None:
                 continue
             for s in sessions:
                 marker = " *" if s.id == session.id else ""
-                print(f"  {s.id}  {s.updated_at}  {len(s.messages)} msgs{marker}")
+                tok = estimate_tokens(s.messages)
+                print(f"  {s.id}  {s.updated_at}  "
+                      f"{len(s.messages)} msgs  ~{tok} tok{marker}")
             continue
 
         if line.startswith("/resume"):
@@ -126,7 +145,10 @@ def main() -> None:
             save_if_content()
             session = target
             agent = _build_agent(session, llm, registry)
-            print(f"(resumed {session.id} — {len(session.messages)} msgs)")
+            print(
+                f"(resumed {session.id} — {len(session.messages)} msgs, "
+                f"~{estimate_tokens(session.messages)} tokens)"
+            )
             continue
 
         if line.startswith("/"):
