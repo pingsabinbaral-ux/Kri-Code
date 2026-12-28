@@ -17,10 +17,12 @@ small so you can understand every line and extend it with your own tools.
 
 ## Scope
 
-Kri is built in small, readable steps. Today it ships four tools
-(`read_file`, `list_dir`, `search`, `run_shell`) and an in-memory
-session. File editing, permissions, and persistence are planned as
-incremental additions — each one small enough to read before it lands.
+Kri is built in small, readable steps. Today it ships six tools
+(`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
+`edit_file`), an in-memory session, and a permission gate for writes
+and shell commands. Persistence, hardening, and UX polish are planned
+as incremental additions — each one small enough to read before it
+lands.
 
 ## Requirements
 
@@ -124,6 +126,11 @@ kri
 You'll get a prompt. Type a request; Kri picks a tool, runs it, feeds
 the result back to the model, and prints the reply.
 
+Kri tells the model which OS it's running on and prefers the specialized
+tools (`list_dir`, `read_file`, `search`) over shell commands. On
+Windows this means the model is nudged to use `dir`, `type`, and
+`findstr` rather than `ls`, `cat`, and `grep`.
+
 ### Listing files
 
 ```
@@ -171,6 +178,46 @@ walk otherwise. The skip list matches `list_dir`. Add a `glob` (e.g.
 The model calls `read_file` and gets the file's UTF-8 contents (up to
 20,000 characters). Reads outside the project root are refused.
 
+### Creating and editing files
+
+```
+> add a console.log to app.js
+```
+
+The model calls `edit_file` with an exact-match `old`/`new` pair, or
+`write_file` with full new contents. Both are gated:
+
+```
+============================================================
+edit_file app.js
+--- old ---
+  // TODO
+--- new ---
+  console.log('mounted');
+--- end ---
+============================================================
+Proceed? [y]es / [n]o / [a]ll (session) :
+```
+
+- `y` — proceed with this call.
+- `n` (or anything else) — refuse. The model receives a
+  `Permission denied by user` string and can adapt — propose a different
+  edit, a different file, or ask you what to do. The file is left
+  untouched.
+- `a` — proceed **and** disable approval prompts for the rest of the
+  session (same as `/auto`).
+
+Safety rails baked into the write tools:
+
+- `write_file` creates parent directories and overwrites existing files.
+- `edit_file` refuses if `old` appears zero times **or more than once** —
+  no silent replace of every occurrence. Include more context to
+  disambiguate.
+- Writes to `.env`, `.env.*`, and inside `.git/` are refused.
+- Binary files (detected by a null byte in the first 8 KB) are refused.
+- Writes outside the project root (via `../` or absolute paths) are
+  refused.
+
 ### Running a shell command
 
 ```
@@ -181,9 +228,14 @@ The model calls `run_shell`, which runs the command in the project root
 and returns stdout+stderr (truncated to ~10k chars). Default timeout is
 30 seconds, max 120.
 
-> **Heads up:** `run_shell` has no approval prompt or denylist yet —
-> that arrives in next step. Anything the model runs actually runs. Its
-> tool description says so, so the model knows not to assume it's safe.
+The shell is `cmd.exe` on Windows and `/bin/sh` on Unix. Kri tells the
+model which one it has, and when a command fails with
+`is not recognized` / `command not found`, the output includes a hint
+pointing at the platform-appropriate alternative.
+
+> **Heads up:** `run_shell` prompts for approval before executing.
+> There is still **no denylist or sandbox** — that lands in Step 9.
+> Anything you approve actually runs.
 
 ### Commands
 
@@ -191,21 +243,33 @@ and returns stdout+stderr (truncated to ~10k chars). Default timeout is
 |---|---|
 | `/exit`, `/quit` | Leave |
 | `/reset` | Clear the conversation context |
+| `/auto` | Toggle auto-approval for write/shell tools (session-only) |
+
+`/auto` prints its new state. When it's ON, `write_file`, `edit_file`,
+and `run_shell` execute without prompting for the rest of the session —
+all other safety rails (sandbox, protected files, ambiguous-edit check,
+timeout, output caps) still apply. Pressing `a` at any approval prompt
+has the same effect.
 
 ## Tools
 
 Currently registered:
 
-| Tool | Purpose |
-|---|---|
-| `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. Returns up to 20,000 characters. |
-| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. |
-| `search` | Regex search across files. Uses `rg` if on PATH, else a pure-Python walk. Returns `file:line: match`, capped at ~50 matches. Optional `glob` filter. Same skip list as `list_dir`. |
-| `run_shell` | Run a shell command in the project root. Default timeout 30s, max 120s. Output truncated to ~10k chars. **No approval prompt or denylist yet** — do not run destructive commands. |
+| Tool | Purpose | Approval |
+|---|---|---|
+| `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. Returns up to 20,000 characters. | no |
+| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. | no |
+| `search` | Regex search across files. Uses `rg` if on PATH, else a pure-Python walk. Returns `file:line: match`, capped at ~50 matches. Optional `glob` filter. Same skip list as `list_dir`. | no |
+| `run_shell` | Run a shell command in the project root. Default timeout 30s, max 120s. Output truncated to ~10k chars. | **yes** |
+| `write_file` | Create or overwrite a UTF-8 text file. Refuses `.env*`, `.git/**`, binaries, and anything outside the project root. | **yes** |
+| `edit_file` | Exact-match string replace. `old` must appear exactly once or the call is refused. | **yes** |
 
 To add a tool, create a `Tool` subclass in `kri/tools.py` with a
 `name`, `description`, `parameters` (JSON Schema), and `run(**kwargs)`
-method, then register it in `kri/__main__.py`.
+method, then register it in `kri/__main__.py`. If it needs approval,
+set `requires_approval = True` and override `preview()` for a readable
+summary. Override `validate()` to reject obvious mistakes before the
+user is prompted.
 
 ## Project layout
 
@@ -218,7 +282,8 @@ kri-code/
     ├── __main__.py      CLI entry point
     ├── config.py        env-driven configuration
     ├── llm.py           thin wrapper around the chat endpoint
-    ├── tools.py         tool registry + read_file, list_dir, search, run_shell
+    ├── tools.py         tool registry + read_file, list_dir, search,
+    │                    run_shell, write_file, edit_file
     └── agent.py         the agent loop
 ```
 
@@ -227,13 +292,18 @@ kri-code/
 - **The loop is the product.** Everything else is peripheral.
 - **Errors are strings.** Tool failures are returned to the model as
   text so it can self-correct, never as a crash.
-- **Paths are sandboxed.** `read_file`, `list_dir`, and `search` refuse
-  to resolve outside the project root.
+- **Paths are sandboxed.** Every tool that touches the filesystem
+  resolves relative to the project root and refuses to escape it.
+- **Safety travels with capability.** Write tools ship with a
+  permission gate and protected-file checks. `run_shell` now has the
+  same gate; a denylist and secret redaction land in Step 9.
 - **A turn cap** stops the model from looping forever.
-- **Safety travels with capability.** Right now that means output caps,
-  a shell timeout, and cwd confinement. Approval prompts and a denylist
-  for `run_shell` land with write tools in Step 3 and hardening in
-  Step 9.
+- **Validation before prompting.** `Registry.run` calls `validate()`
+  first, so users are never asked to approve an obviously-bad call
+  (bad path, missing file, ambiguous edit).
+- **Platform awareness.** The model is told which OS and shell it's on,
+  and shell failures include a hint. Smaller models still sometimes
+  reach for `ls` — the hint gets them unstuck.
 
 ## License
 

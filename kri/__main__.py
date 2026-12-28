@@ -1,7 +1,15 @@
 from pathlib import Path
 from .config import Config
 from .llm import LLM
-from .tools import Registry, ReadFileTool, ListDirTool, SearchTool, RunShellTool
+from .tools import (
+    Registry,
+    ReadFileTool,
+    ListDirTool,
+    SearchTool,
+    RunShellTool,
+    WriteFileTool,
+    EditFileTool,
+)
 from .agent import Agent
 
 
@@ -17,11 +25,16 @@ def main() -> None:
     registry.register(ListDirTool(root))
     registry.register(SearchTool(root))
     registry.register(RunShellTool(root))
+    registry.register(WriteFileTool(root))
+    registry.register(EditFileTool(root))
 
     agent = Agent(LLM(cfg), registry)
 
     print(f"Kri Code — {cfg.model} @ {cfg.base_url}")
-    print("Type a message. '/exit' quits, '/reset' clears context.")
+    print(
+        "Type a message. "
+        "'/exit' quits, '/reset' clears context, '/auto' toggles approvals."
+    )
     while True:
         try:
             line = input("\n> ").strip()
@@ -35,6 +48,11 @@ def main() -> None:
         if line == "/reset":
             agent = Agent(LLM(cfg), registry)
             print("(context reset)")
+            continue
+        if line == "/auto":
+            registry.auto_approve = not registry.auto_approve
+            state = "ON" if registry.auto_approve else "OFF"
+            print(f"(approval prompts are now {state})")
             continue
         print()
         print(agent.run(line))

@@ -1,16 +1,61 @@
 import fnmatch
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 from pathlib import Path
 
 
+def platform_hint() -> str:
+    """One-line OS/shell description, shared by system prompt + shell tool."""
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        return (
+            "You are on Windows. The shell is cmd.exe (NOT bash). "
+            "Use Windows commands: dir, type, findstr, copy, del, move, mkdir. "
+            "Do NOT use Unix commands like ls, cat, grep, rm, or paths like /tmp."
+        )
+    if sys_name == "Darwin":
+        return (
+            "You are on macOS. The shell is /bin/sh (Unix). "
+            "Use ls, cat, grep, etc. /tmp exists."
+        )
+    return (
+        "You are on Linux. The shell is /bin/sh (Unix). "
+        "Use ls, cat, grep, etc. /tmp exists."
+    )
+
+
+def _shell_failure_hint(output: str) -> str:
+    """Return a hint string when the output looks like 'command not found'."""
+    lower = output.lower()
+    if "is not recognized" not in lower and "command not found" not in lower:
+        return ""
+    if platform.system() == "Windows":
+        return (
+            "[hint] That command doesn't exist on Windows cmd.exe. "
+            "Try: dir (not ls), type (not cat), findstr (not grep). "
+            "/tmp/ does not exist on Windows."
+        )
+    return "[hint] That command is not installed. Try 'which <cmd>' or use an alternative."
+
+
 class Tool:
     name: str = ""
     description: str = ""
     parameters: dict = {}
+    requires_approval: bool = False
+
+    def validate(self, args: dict) -> str | None:
+        """Pre-flight check. Return an error string to reject the call."""
+        return None
+
+    def preview(self, args: dict) -> str:
+        """Human-readable summary shown before asking for approval."""
+        parts = ", ".join(f"{k}={v!r}" for k, v in args.items())
+        return f"{self.name}({parts})"
 
     def run(self, **kwargs) -> str:
         raise NotImplementedError
@@ -31,6 +76,30 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", "build"}
 
 def _skipped(name: str) -> bool:
     return name in _SKIP_DIRS or name.endswith(".egg-info")
+
+
+def _protected_write_reason(root: Path, target: Path) -> str | None:
+    """Refuse writes to .env* and inside .git/."""
+    name = target.name
+    if name == ".env" or name.startswith(".env."):
+        return "Error: writes to .env files are not allowed."
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return "Error: target is outside the project root."
+    if ".git" in rel.parts:
+        return "Error: writes inside .git/ are not allowed."
+    return None
+
+
+def _looks_binary(path: Path) -> bool:
+    """Cheap binary check: null byte in the first 8 KB."""
+    try:
+        with path.open("rb") as f:
+            chunk = f.read(8192)
+    except OSError:
+        return False
+    return b"\x00" in chunk
 
 
 class ReadFileTool(Tool):
@@ -292,8 +361,9 @@ class RunShellTool(Tool):
     description = (
         "Run a shell command in the project root and return stdout+stderr. "
         "Default timeout 30s, max 120s. Output is truncated to ~10k chars. "
-        "NOTE: there is no approval prompt or denylist yet — do not run "
-        "destructive commands; assume anything you run actually executes."
+        "The user will be prompted to approve each command. "
+        f"{platform_hint()} "
+        "NOTE: there is no denylist or sandbox yet — be careful."
     )
     parameters = {
         "type": "object",
@@ -306,11 +376,21 @@ class RunShellTool(Tool):
         },
         "required": ["command"],
     }
+    requires_approval = True
 
     MAX_OUTPUT = 10_000
 
     def __init__(self, root: Path):
         self.root = root.resolve()
+
+    def validate(self, args: dict) -> str | None:
+        command = args.get("command", "")
+        if not isinstance(command, str) or not command.strip():
+            return "Error: 'command' is required and must be a non-empty string."
+        return None
+
+    def preview(self, args: dict) -> str:
+        return f"run_shell: {args.get('command', '?')}"
 
     def run(self, command: str, timeout: int = 30) -> str:
         try:
@@ -345,16 +425,192 @@ class RunShellTool(Tool):
         if not combined:
             combined = f"(no output, exit code {proc.returncode})"
         elif proc.returncode != 0:
-            combined = f"(exit {proc.returncode})\n{combined}"
+            hint = _shell_failure_hint(combined)
+            if hint:
+                combined = f"{hint}\n(exit {proc.returncode})\n{combined}"
+            else:
+                combined = f"(exit {proc.returncode})\n{combined}"
 
         if len(combined) > self.MAX_OUTPUT:
             combined = combined[: self.MAX_OUTPUT] + "\n... (truncated)"
         return combined
 
 
+class WriteFileTool(Tool):
+    name = "write_file"
+    description = (
+        "Create or overwrite a UTF-8 text file in the project. Requires user "
+        "approval. Refuses .env*, .git/**, and binaries."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "File path relative to the project root.",
+            },
+            "content": {
+                "type": "string",
+                "description": "Full new file contents.",
+            },
+        },
+        "required": ["path", "content"],
+    }
+    requires_approval = True
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def validate(self, args: dict) -> str | None:
+        path = args.get("path", "")
+        content = args.get("content", "")
+        if not isinstance(path, str) or not path:
+            return "Error: 'path' is required and must be a non-empty string."
+        if not isinstance(content, str):
+            return "Error: 'content' must be a string."
+        target, err = _sandbox(self.root, path)
+        if err:
+            return err
+        prot = _protected_write_reason(self.root, target)
+        if prot:
+            return prot
+        if target.exists() and target.is_dir():
+            return f"Error: '{path}' is a directory."
+        if target.exists() and target.is_file() and _looks_binary(target):
+            return f"Error: refusing to overwrite binary file '{path}'."
+        if "\x00" in content:
+            return "Error: refusing to write content containing a null byte."
+        return None
+
+    def preview(self, args: dict) -> str:
+        path = args.get("path", "?")
+        content = args.get("content", "")
+        if not isinstance(content, str):
+            content = repr(content)
+        shown = content if len(content) <= 500 else content[:500] + "\n... [truncated]"
+        return (
+            f"write_file {path}  ({len(content)} chars)\n"
+            f"--- content ---\n{shown}\n--- end ---"
+        )
+
+    def run(self, path: str, content: str) -> str:
+        target, err = _sandbox(self.root, path)
+        if err:
+            return err
+        prot = _protected_write_reason(self.root, target)
+        if prot:
+            return prot
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError as e:
+            return f"Error: could not write '{path}': {e}"
+        return f"Wrote {len(content)} chars to {path}."
+
+
+class EditFileTool(Tool):
+    name = "edit_file"
+    description = (
+        "Exact-match string replace in a UTF-8 text file. 'old' must appear "
+        "exactly once or the edit is refused. Requires user approval."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "old": {
+                "type": "string",
+                "description": "Exact text to find (must be unique).",
+            },
+            "new": {"type": "string", "description": "Replacement text."},
+        },
+        "required": ["path", "old", "new"],
+    }
+    requires_approval = True
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def validate(self, args: dict) -> str | None:
+        path = args.get("path", "")
+        old = args.get("old", "")
+        new = args.get("new", "")
+        if not isinstance(path, str) or not path:
+            return "Error: 'path' is required and must be a non-empty string."
+        if not isinstance(old, str) or not isinstance(new, str):
+            return "Error: 'old' and 'new' must be strings."
+        if not old:
+            return "Error: 'old' must be a non-empty string."
+        target, err = _sandbox(self.root, path)
+        if err:
+            return err
+        prot = _protected_write_reason(self.root, target)
+        if prot:
+            return prot
+        if not target.exists():
+            return f"Error: '{path}' does not exist."
+        if not target.is_file():
+            return f"Error: '{path}' is not a file."
+        if "\x00" in new:
+            return "Error: refusing to write content containing a null byte."
+        try:
+            text = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return f"Error: '{path}' is not UTF-8 text."
+        except OSError as e:
+            return f"Error: could not read '{path}': {e}"
+        count = text.count(old)
+        if count == 0:
+            return f"Error: 'old' string not found in '{path}'."
+        if count > 1:
+            return (
+                f"Error: 'old' string appears {count} times in '{path}'; "
+                "refusing ambiguous edit. Include more surrounding context."
+            )
+        return None
+
+    def preview(self, args: dict) -> str:
+        path = args.get("path", "?")
+        old = args.get("old", "")
+        new = args.get("new", "")
+
+        def clip(s: str, n: int = 200) -> str:
+            if not isinstance(s, str):
+                return repr(s)
+            return s if len(s) <= n else s[:n] + f"\n... [truncated, {len(s)} chars total]"
+
+        return (
+            f"edit_file {path}\n"
+            f"--- old ---\n{clip(old)}\n"
+            f"--- new ---\n{clip(new)}\n"
+            f"--- end ---"
+        )
+
+    def run(self, path: str, old: str, new: str) -> str:
+        target, err = _sandbox(self.root, path)
+        if err:
+            return err
+        prot = _protected_write_reason(self.root, target)
+        if prot:
+            return prot
+        try:
+            text = target.read_text(encoding="utf-8")
+        except OSError as e:
+            return f"Error: could not read '{path}': {e}"
+        if text.count(old) != 1:
+            return f"Error: 'old' must appear exactly once in '{path}'."
+        new_text = text.replace(old, new, 1)
+        try:
+            target.write_text(new_text, encoding="utf-8")
+        except OSError as e:
+            return f"Error: could not write '{path}': {e}"
+        return f"Edited {path}: replaced {len(old)} chars with {len(new)} chars."
+
+
 class Registry:
     def __init__(self):
         self._tools: dict[str, Tool] = {}
+        self.auto_approve: bool = False
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -372,10 +628,44 @@ class Registry:
             for t in self._tools.values()
         ]
 
+    def _approve(self, tool: Tool, args: dict) -> bool:
+        if self.auto_approve:
+            return True
+        print()
+        print("=" * 60)
+        print(tool.preview(args))
+        print("=" * 60)
+        try:
+            reply = input(
+                "Proceed? [y]es / [n]o / [a]ll (session) : "
+            ).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+        if reply in {"y", "yes"}:
+            return True
+        if reply in {"a", "all"}:
+            self.auto_approve = True
+            print("(approval prompts disabled for this session)")
+            return True
+        return False
+
     def run(self, name: str, args: dict) -> str:
         tool = self._tools.get(name)
         if tool is None:
             return f"Error: unknown tool '{name}'."
+        if not isinstance(args, dict):
+            return f"Error: arguments for '{name}' must be a dict."
+
+        # Cheap validation BEFORE prompting, so we don't ask about calls that
+        # would obviously fail (missing path, protected file, bad old string).
+        err = tool.validate(args)
+        if err:
+            return err
+
+        if tool.requires_approval and not self._approve(tool, args):
+            return "Permission denied by user. No changes were made."
+
         try:
             return tool.run(**args)
         except TypeError as e:
