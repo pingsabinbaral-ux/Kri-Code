@@ -16,15 +16,17 @@ small so you can understand every line and extend it with your own tools.
   it from inside whatever project you want it to work on.
 - Persisted sessions — quit and come back where you left off.
 - Context compaction — long sessions keep working.
+- Persistent auth and preferences — `/login` once, then `/model` and
+  `/thinking` from any folder.
 
 ## Scope
 
 Kri is built in small, readable steps. Today it ships six tools
 (`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
 `edit_file`), a permission gate for writes and shell commands, persisted
-sessions, and context compaction. Hardening, skills, and UX polish are
-planned as incremental additions — each one small enough to read before
-it lands.
+sessions, context compaction, and persistent auth/settings. Hardening,
+skills, and UX polish are planned as incremental additions — each one
+small enough to read before it lands.
 
 ## Requirements
 
@@ -99,11 +101,35 @@ This is optional; Kri works without it.
 
 ## Configure
 
-Kri reads configuration from environment variables, loaded from a
-`.env` file at the repo root. The file is optional — if it is absent,
-Kri falls back to variables already set in your shell.
+Kri reads configuration from three sources, in precedence order:
 
-Create it from the template:
+1. **CLI flags** — `--api-key`, `--base-url`, `--model`, `--provider`,
+   `--thinking` (session-only).
+2. **`~/.kri/`** — persisted auth and default preferences (set once,
+   works from any folder).
+3. **Environment variables** — `.env` at the repo root, or vars already
+   in your shell.
+
+### The easy way: `/login`
+
+Start `kri` from any folder and run:
+
+```
+> /login
+```
+
+It lists known providers (`openai`, `nvidia`, `groq`, `ollama`), prompts
+for one, and stores the API key in `~/.kri/auth.json` (mode 0600 on
+POSIX). If you're switching providers, it also saves that as the new
+default and picks a sensible fallback model — then `/model` lets you
+pick from the live list.
+
+You only do this **once**, ever. From then on, `kri` picks up your key
+from `~/.kri/auth.json` regardless of which folder you start it from.
+
+### The manual way: `.env`
+
+If you prefer environment variables:
 
 ```bash
 cp .env.example .env             # macOS/Linux
@@ -124,9 +150,37 @@ KRI_MODEL=your-model-id
 | `KRI_BASE_URL` | no | Base URL of an OpenAI-compatible API. Defaults to `https://api.openai.com/v1`. |
 | `KRI_MODEL` | no | Model ID served by that endpoint. Defaults to `gpt-4o-mini`. |
 | `KRI_CONTEXT_LIMIT` | no | Context size threshold for compaction (tokens). Defaults to `10000`. |
+| `KRI_THINKING` | no | Default thinking level (`off`/`low`/`medium`/`high`). |
 
 `.env` is **never committed** — keep it out of git. `.env.example`
 stays in the repo as the template and documentation of the knobs.
+
+### Persistent state files
+
+`~/.kri/auth.json` (credentials, chmod 0600 on POSIX):
+
+```json
+{
+  "version": 1,
+  "providers": {
+    "openai":  {"api_key": "sk-..."},
+    "nvidia":  {"api_key": "nvapi-..."}
+  }
+}
+```
+
+`~/.kri/settings.json` (defaults):
+
+```json
+{
+  "version": 1,
+  "defaultProvider": "nvidia",
+  "defaultModel": "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "defaultThinkingLevel": "off"
+}
+```
+
+Both files are optional. Missing → empty state, falls back to env vars.
 
 ## Usage
 
@@ -146,6 +200,49 @@ Kri tells the model which OS it's running on and prefers the specialized
 tools (`list_dir`, `read_file`, `search`) over shell commands. On
 Windows this means the model is nudged to use `dir`, `type`, and
 `findstr` rather than `ls`, `cat`, and `grep`.
+
+### Persistent auth and defaults
+
+`/login`, `/model`, `/thinking` change persistent state under `~/.kri/`.
+Set once, works from any folder. Survives restarts.
+
+- **`/login`** — lists providers (with `✓` next to ones that already
+  have a stored key), prompts for a key, saves it. If the provider
+  differs from the current one, it also becomes the new default.
+  Supports `/login <provider>` for direct login and `/login @<provider>`
+  for the same.
+- **`/model`** — with no argument, queries the provider's live model
+  list via the OpenAI-compatible `/v1/models` endpoint and marks the
+  current model with `*`. (Model lists are NOT hardcoded — they change
+  too often.) With an argument:
+  - `/model <id>` — switch model on the current provider.
+  - `/model @<provider>` — switch provider and its fallback model.
+  - Both save as default.
+- **`/thinking <level>`** — `off`, `low`, `medium`, `high`. Sets the
+  default and forwards `reasoning_effort` via `extra_body` on the next
+  call. If the model rejects it (many don't accept the parameter), Kri
+  falls back once, remembers for the session, and notes it. The
+  fallback is transparent — you'll see a one-line note the first time
+  it happens.
+- **`/status`** — one-screen summary: provider, model, base URL,
+  thinking level (with a note if the model rejected it), masked API
+  key, state directory, and current session info.
+
+### Why no hardcoded model catalog
+
+Model lists change constantly. Kri queries `/v1/models` when you run
+`/model`, which returns the live list from your provider. The provider
+table in `kri/providers.py` holds only:
+
+- `base_url` — where the endpoint lives
+- `env_key` — which env var to check for a key
+- `fallback_model` — used when `/v1/models` isn't available (as a
+  starting point if the API can't be reached, or when switching
+  providers)
+
+Adding a new OpenAI-compatible provider is one entry in `PROVIDERS`.
+Any model the endpoint serves can be used even if it's not listed —
+`/model <id>` accepts free-form IDs.
 
 ### Sessions
 
@@ -340,6 +437,12 @@ pointing at the platform-appropriate alternative.
 | `/new` | Start a fresh session (saves the current one first) |
 | `/reset` | Alias for `/new` |
 | `/compact` | Compact the current context, printing before/after tokens |
+| `/login [provider]` | Store an API key in `~/.kri/auth.json` |
+| `/model` | List live models for the current provider |
+| `/model <id>` | Switch model on the current provider |
+| `/model @<provider>` | Switch provider + its fallback model |
+| `/thinking [level]` | Show or set `off`/`low`/`medium`/`high` |
+| `/status` | Show provider, model, base URL, thinking, key, state dir |
 | `/sessions` | List saved sessions (`*` marks the current one) |
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
@@ -379,17 +482,20 @@ kri-code/
 ├── README.md
 └── kri/
     ├── __main__.py      CLI entry point
-    ├── config.py        env-driven configuration
+    ├── config.py        env + state + CLI → effective Config
     ├── llm.py           thin wrapper around the chat endpoint
-    ├── session.py       session persistence (load/save/list/prune)
+    ├── providers.py     known providers (base URL, env key, fallback model)
+    ├── state.py         ~/.kri/auth.json + ~/.kri/settings.json
+    ├── session.py       session persistence (project-local .kri/sessions)
     ├── context.py       token estimation + context compaction
     ├── tools.py         tool registry + read_file, list_dir, search,
     │                    run_shell, write_file, edit_file
     └── agent.py         the agent loop
 ```
 
-Sessions are stored in `.kri/sessions/` relative to the project root
-(cwd at startup).
+- **Global state** lives in `~/.kri/` (auth, settings).
+- **Sessions** live in `.kri/sessions/` under the project root.
+- **`.env`** sits at the repo root (or the current directory).
 
 ## Design notes
 
@@ -419,6 +525,19 @@ Sessions are stored in `.kri/sessions/` relative to the project root
   tool details were omitted, so the model knows it might need to
   re-fetch. The system prompt and the most recent turns are always kept
   verbatim — a compaction is never allowed to drop the current task.
+- **No hardcoded model catalog.** Model lists change constantly. `/model`
+  queries the provider's `/v1/models` endpoint live. The `providers.py`
+  table only carries what can't be fetched from the API: base URL, env
+  var name, and a fallback model for when the list isn't reachable.
+- **Credential precedence is per-field.** CLI flag → `~/.kri` state →
+  env → default. Setting `--model` for one run doesn't overwrite your
+  saved default.
+- **`/login` is a one-time cost.** After that, `kri` finds your key from
+  `~/.kri/auth.json` regardless of folder, shell, or session.
+- **`/thinking` is safe by construction.** We always send
+  `reasoning_effort` when a level is set and fall back once if the model
+  rejects it. No upfront "does this model support thinking?" check —
+  that would require a hardcoded flag.
 
 ## License
 
