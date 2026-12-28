@@ -14,15 +14,16 @@ small so you can understand every line and extend it with your own tools.
 - A tool registry — small, extensible, and easy to add to.
 - A CLI that operates on the **current working directory**, so you run
   it from inside whatever project you want it to work on.
+- Persisted sessions — quit and come back where you left off.
 
 ## Scope
 
 Kri is built in small, readable steps. Today it ships six tools
 (`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
-`edit_file`), an in-memory session, and a permission gate for writes
-and shell commands. Persistence, hardening, and UX polish are planned
-as incremental additions — each one small enough to read before it
-lands.
+`edit_file`), a permission gate for writes and shell commands, and
+persisted sessions that auto-resume. Hardening, skills, and UX polish
+are planned as incremental additions — each one small enough to read
+before it lands.
 
 ## Requirements
 
@@ -131,6 +132,36 @@ tools (`list_dir`, `read_file`, `search`) over shell commands. On
 Windows this means the model is nudged to use `dir`, `type`, and
 `findstr` rather than `ls`, `cat`, and `grep`.
 
+### Sessions
+
+Sessions are saved to `.kri/sessions/<id>.json` under the project root
+(the cwd where you ran `kri`). Each file contains the full message list
+— user turns, assistant messages, tool calls and results.
+
+- **Auto-resume:** on startup Kri loads the most recently updated
+  session and continues it. You'll see `Resumed session <id>`.
+- **`/new`** (or `/reset`) — start a fresh session. The current one is
+  saved first, so nothing is lost; you can `/resume` it later.
+- **`/sessions`** — list saved sessions: id, last-updated time, message
+  count. A `*` marks the current session.
+- **`/resume <id>`** — switch to a saved session. Accepts a prefix as
+  long as it's unique (so `/resume 20251227` works if only one session
+  starts with that date).
+- **Pruning:** Kri keeps the 50 most recently updated sessions and
+  deletes the oldest beyond that. Old sessions are dropped as new ones
+  are created, never while you're using them.
+
+Empty sessions — created by `/new` and then quit without a turn — don't
+produce a file. A session file is only written once there's at least
+one non-system message.
+
+`.kri/` is skipped by `list_dir` and `search` — it's agent state, not
+project content. Explicit `read_file .kri/sessions/<id>.json` still
+works.
+
+**Tip:** add `.kri/` to your project's `.gitignore`. The session files
+contain your conversation history.
+
 ### Listing files
 
 ```
@@ -146,7 +177,7 @@ index.html
 
 Directories show a trailing `/`. Pass `depth` (up to 3) to recurse into
 subfolders — at `depth=2`, a `js/` folder would show its contents
-indented beneath it. `list_dir` skips `.git`, `node_modules`,
+indented beneath it. `list_dir` skips `.git`, `.kri`, `node_modules`,
 `__pycache__`, `.venv`, `dist`, `build`, and `*.egg-info`, and caps
 output at ~200 entries.
 
@@ -241,8 +272,11 @@ pointing at the platform-appropriate alternative.
 
 | Command | Does |
 |---|---|
-| `/exit`, `/quit` | Leave |
-| `/reset` | Clear the conversation context |
+| `/exit`, `/quit` | Leave (saves the current session) |
+| `/new` | Start a fresh session (saves the current one first) |
+| `/reset` | Alias for `/new` |
+| `/sessions` | List saved sessions (`*` marks the current one) |
+| `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
 
 `/auto` prints its new state. When it's ON, `write_file`, `edit_file`,
@@ -258,7 +292,7 @@ Currently registered:
 | Tool | Purpose | Approval |
 |---|---|---|
 | `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. Returns up to 20,000 characters. | no |
-| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. | no |
+| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `.kri`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. | no |
 | `search` | Regex search across files. Uses `rg` if on PATH, else a pure-Python walk. Returns `file:line: match`, capped at ~50 matches. Optional `glob` filter. Same skip list as `list_dir`. | no |
 | `run_shell` | Run a shell command in the project root. Default timeout 30s, max 120s. Output truncated to ~10k chars. | **yes** |
 | `write_file` | Create or overwrite a UTF-8 text file. Refuses `.env*`, `.git/**`, binaries, and anything outside the project root. | **yes** |
@@ -282,10 +316,14 @@ kri-code/
     ├── __main__.py      CLI entry point
     ├── config.py        env-driven configuration
     ├── llm.py           thin wrapper around the chat endpoint
+    ├── session.py       session persistence (load/save/list/prune)
     ├── tools.py         tool registry + read_file, list_dir, search,
     │                    run_shell, write_file, edit_file
     └── agent.py         the agent loop
 ```
+
+Sessions are stored in `.kri/sessions/` relative to the project root
+(cwd at startup).
 
 ## Design notes
 
@@ -304,6 +342,12 @@ kri-code/
 - **Platform awareness.** The model is told which OS and shell it's on,
   and shell failures include a hint. Smaller models still sometimes
   reach for `ls` — the hint gets them unstuck.
+- **Sessions live with the project.** `.kri/sessions/` is under the cwd
+  because sessions reference paths relative to that project — resuming
+  one from a different project would be misleading.
+- **The agent and the session share the messages list.** `agent.messages`
+  and `session.messages` are the same Python list, so appends in the
+  loop are immediately visible to `session.save()`.
 
 ## License
 

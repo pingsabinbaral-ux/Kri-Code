@@ -71,7 +71,7 @@ def _sandbox(root: Path, path: str) -> tuple[Path | None, str | None]:
     return target, None
 
 
-_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "dist", "build"}
+_SKIP_DIRS = {".git", ".kri", "node_modules", "__pycache__", ".venv", "dist", "build"}
 
 
 def _skipped(name: str) -> bool:
@@ -140,9 +140,10 @@ class ListDirTool(Tool):
     name = "list_dir"
     description = (
         "List files and directories under a path in the project, recursively "
-        "up to `depth` levels (default 1, max 3). Skips .git, node_modules, "
-        "__pycache__, .venv, dist, build, and *.egg-info. Output is capped at "
-        "~200 entries. Directories are shown with a trailing '/'."
+        "up to `depth` levels (default 1, max 3). Skips .git, .kri, "
+        "node_modules, __pycache__, .venv, dist, build, and *.egg-info. "
+        "Output is capped at ~200 entries. Directories are shown with a "
+        "trailing '/'."
     )
     parameters = {
         "type": "object",
@@ -223,8 +224,8 @@ class SearchTool(Tool):
         "Search for a regex pattern across files in the project. Uses ripgrep "
         "(rg) if available, otherwise a pure-Python walk. Returns up to 50 "
         "matches as 'file:line: match'. Optional `glob` filters filenames, "
-        "e.g. '*.py'. Skips .git, node_modules, __pycache__, .venv, dist, "
-        "build, and *.egg-info."
+        "e.g. '*.py'. Skips .git, .kri, node_modules, __pycache__, .venv, "
+        "dist, build, and *.egg-info."
     )
     parameters = {
         "type": "object",
@@ -266,8 +267,6 @@ class SearchTool(Tool):
             "rg", "--line-number", "--no-heading", "--color=never",
             "--max-count", str(self.MAX_MATCHES),
         ]
-        # Mirror the same skip list as list_dir. rg already skips hidden
-        # files (including .git) by default.
         for d in _SKIP_DIRS - {".git"}:
             cmd += ["--glob", f"!{d}"]
         cmd += ["--glob", "!*.egg-info"]
@@ -402,7 +401,7 @@ class RunShellTool(Tool):
         try:
             proc = subprocess.run(
                 command,
-                shell=True,            # cmd /c on Windows, /bin/sh -c elsewhere
+                shell=True,
                 cwd=self.root,
                 capture_output=True,
                 timeout=timeout,
@@ -657,8 +656,6 @@ class Registry:
         if not isinstance(args, dict):
             return f"Error: arguments for '{name}' must be a dict."
 
-        # Cheap validation BEFORE prompting, so we don't ask about calls that
-        # would obviously fail (missing path, protected file, bad old string).
         err = tool.validate(args)
         if err:
             return err
