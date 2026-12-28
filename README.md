@@ -18,15 +18,17 @@ small so you can understand every line and extend it with your own tools.
 - Context compaction — long sessions keep working.
 - Persistent auth and preferences — `/login` once, then `/model` and
   `/thinking` from any folder.
+- Project awareness — git branch, todo lists, stale-read detection.
 
 ## Scope
 
-Kri is built in small, readable steps. Today it ships six tools
+Kri is built in small, readable steps. Today it ships eight tools
 (`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
-`edit_file`), a permission gate for writes and shell commands, persisted
-sessions, context compaction, and persistent auth/settings. Hardening,
-skills, and UX polish are planned as incremental additions — each one
-small enough to read before it lands.
+`edit_file`, `todo_read`, `todo_write`), a permission gate for writes
+and shell commands, persisted sessions, context compaction, persistent
+auth/settings, and project awareness. Hardening, skills, and UX polish
+are planned as incremental additions — each one small enough to read
+before it lands.
 
 ## Requirements
 
@@ -36,6 +38,9 @@ small enough to read before it lands.
   the `/v1/chat/completions` protocol).
 - Optional: `tiktoken` for accurate token counting. Without it, Kri
   estimates tokens as `chars // 4`.
+- Optional: `git` on your PATH — if present, Kri injects branch, dirty
+  state, and recent commits into the model's context. If absent,
+  degrades silently.
 
 ## Install
 
@@ -201,6 +206,73 @@ tools (`list_dir`, `read_file`, `search`) over shell commands. On
 Windows this means the model is nudged to use `dir`, `type`, and
 `findstr` rather than `ls`, `cat`, and `grep`.
 
+### Project awareness
+
+The agent gets three kinds of context about the project without asking:
+
+**Git context.** At the start of each turn, Kri runs `git rev-parse
+--abbrev-ref HEAD`, `git status --porcelain`, and `git log --oneline -5`
+and injects a compact summary as a system message:
+
+```
+[Project context]
+Git branch: main
+Working tree: dirty (2 changed, 1 untracked)
+Recent commits:
+  abc1234 Step 6: persistent auth, settings, and /model /thinking /login
+  def5678 Step 5: token counting and context compaction
+```
+
+The model sees the branch and commit state *unprompted* — if you ask
+"what should I work on next?" it already knows you're on `main` with
+uncommitted changes. Outside a git repo (or when `git` isn't installed)
+this degrades silently — no message is injected.
+
+**Task todos.** For multi-step work, the model can plan with two tools:
+
+- `todo_write(todos)` — replace the entire list. Each item:
+  `{text, status}`. `status` is `pending` / `in_progress` / `completed`.
+- `todo_read()` — read the current list.
+
+Persisted to `.kri/todos.json` under the project root, so they survive
+restarts. The current todo list is also injected into `[Project context]`
+each turn so the model always sees its own plan. Try:
+
+```
+> refactor the theme toggle. read app.js first, then edit it, then run the tests.
+```
+
+The model will plan with `todo_write`, update statuses as it goes, and
+refer to the list across turns.
+
+User-side display:
+
+```
+> /todo
+1. [x] read app.js
+2. [~] edit theme toggle
+3. [ ] run tests
+
+> /todo clear
+(todos cleared)
+```
+
+**Stale-read detection.** Kri records the mtime of every file the agent
+reads or writes. If a file changes on disk between turns (external
+edit, shell command, another process), the next turn's prompt includes:
+
+```
+[Stale reads]
+These files were read earlier in this session but have changed on disk since:
+  - app.js
+Re-read them before relying on their contents.
+```
+
+So the model doesn't rely on outdated content. The reminder disappears
+once the file is re-read (which updates the tracked mtime). Writes by
+`edit_file` and `write_file` also update the tracker, so a file the
+agent itself just modified is not falsely flagged.
+
 ### Persistent auth and defaults
 
 `/login`, `/model`, `/thinking` change persistent state under `~/.kri/`.
@@ -236,9 +308,7 @@ table in `kri/providers.py` holds only:
 
 - `base_url` — where the endpoint lives
 - `env_key` — which env var to check for a key
-- `fallback_model` — used when `/v1/models` isn't available (as a
-  starting point if the API can't be reached, or when switching
-  providers)
+- `fallback_model` — used when `/v1/models` isn't available
 
 Adding a new OpenAI-compatible provider is one entry in `PROVIDERS`.
 Any model the endpoint serves can be used even if it's not listed —
@@ -257,15 +327,12 @@ Sessions are saved to `.kri/sessions/<id>.json` under the project root
 - **`/sessions`** — list saved sessions: id, last-updated time, message
   count, estimated tokens. A `*` marks the current session.
 - **`/resume <id>`** — switch to a saved session. Accepts a prefix as
-  long as it's unique (so `/resume 20251227` works if only one session
-  starts with that date).
+  long as it's unique.
 - **Pruning:** Kri keeps the 50 most recently updated sessions and
-  deletes the oldest beyond that. Old sessions are dropped as new ones
-  are created, never while you're using them.
+  deletes the oldest beyond that.
 
-Empty sessions — created by `/new` and then quit without a turn — don't
-produce a file. A session file is only written once there's at least
-one non-system message.
+Empty sessions don't produce a file. A session file is only written once
+there's at least one non-system message.
 
 `.kri/` is skipped by `list_dir` and `search` — it's agent state, not
 project content. Explicit `read_file .kri/sessions/<id>.json` still
@@ -287,31 +354,30 @@ assistant message, every round trip. Kri keeps this under control with
   total over `KRI_CONTEXT_LIMIT` (default **10,000 tokens**), Kri
   compacts *before* appending your message. You'll see a line like
   `(auto-compacted: 12400 -> 3100 tokens)`.
-- **Manual trigger.** `/compact` compacts immediately, printing before
-  and after token counts.
+- **Manual trigger.** `/compact` compacts immediately.
 - **What compaction does.**
   - The **primary system prompt** is preserved verbatim.
+  - The **dynamic system slots** (`[Project context]`, `[Stale reads]`)
+    are preserved verbatim.
   - The **last 3 turns** (current task + previous two exchanges) are
     kept verbatim.
   - **Everything older** is replaced with a single `[Compacted context]`
     system note that condenses each old turn to `U: <first 400 chars>` /
     `A: <first 200 chars>` lines. Tool calls and tool results are
-    omitted — they dominate size and can be re-fetched if needed.
+    omitted.
   - If the result is still over the limit, Kri keeps fewer recent
     turns, and as a last resort truncates tool results in the most
     recent turn.
   - If compaction runs multiple times, prior summary notes are carried
-    forward into the new summary — no accumulation, no lost history.
+    forward.
 - **What compaction never does.**
-  - Never touches the system prompt.
-  - Never drops the current user request (auto-compact happens *before*
-    your message is appended; manual `/compact` keeps at least the last
-    turn verbatim).
+  - Never touches the system prompt or the dynamic context slots.
+  - Never drops the current user request.
   - Never runs mid-tool-call — compaction only happens at turn
     boundaries.
 
 **Tuning the threshold.** Set `KRI_CONTEXT_LIMIT` in `.env` to match
-your model's context window minus a safety margin. Typical values:
+your model's context window minus a safety margin.
 
 | Model family | Suggested `KRI_CONTEXT_LIMIT` |
 |---|---|
@@ -319,28 +385,15 @@ your model's context window minus a safety margin. Typical values:
 | 32k context | 20000 |
 | 128k context | 100000 |
 
-The default of 10,000 is deliberately conservative — it works on almost
-any model but compacts fairly often. If your model has a large window
-and you want to keep more history verbatim, raise it.
-
 ### Listing files
 
 ```
 > list the files here
 ```
 
-The model calls `list_dir` and gets back:
-
-```
-app.js
-index.html
-```
-
-Directories show a trailing `/`. Pass `depth` (up to 3) to recurse into
-subfolders — at `depth=2`, a `js/` folder would show its contents
-indented beneath it. `list_dir` skips `.git`, `.kri`, `node_modules`,
-`__pycache__`, `.venv`, `dist`, `build`, and `*.egg-info`, and caps
-output at ~200 entries.
+`list_dir` skips `.git`, `.kri`, `node_modules`, `__pycache__`,
+`.venv`, `dist`, `build`, and `*.egg-info`. Directories show a trailing
+`/`. Pass `depth` (up to 3) to recurse.
 
 ### Searching the codebase
 
@@ -348,18 +401,8 @@ output at ~200 entries.
 > where is the theme toggle handled?
 ```
 
-The model calls `search` and gets hits back as `file:line: match`:
-
-```
-app.js:22:  const themeBtn = $('#theme');
-app.js:23:  const isDark = () => root.dataset.theme
-app.js:34:  themeBtn.addEventListener('click', () => {
-...
-```
-
-`search` uses `rg` if it's on your PATH and falls back to a pure-Python
-walk otherwise. The skip list matches `list_dir`. Add a `glob` (e.g.
-`*.js`) to narrow the search; results are capped at ~50 matches.
+`search` uses `rg` if on PATH, else a pure-Python walk. Returns
+`file:line: match`, capped at ~50 matches. Optional `glob` filter.
 
 ### Reading a file
 
@@ -367,8 +410,8 @@ walk otherwise. The skip list matches `list_dir`. Add a `glob` (e.g.
 > read index.html
 ```
 
-The model calls `read_file` and gets the file's UTF-8 contents (up to
-20,000 characters). Reads outside the project root are refused.
+`read_file` gets up to 20,000 characters. Reads outside the project root
+are refused. Reads are tracked for stale-read detection.
 
 ### Creating and editing files
 
@@ -376,8 +419,8 @@ The model calls `read_file` and gets the file's UTF-8 contents (up to
 > add a console.log to app.js
 ```
 
-The model calls `edit_file` with an exact-match `old`/`new` pair, or
-`write_file` with full new contents. Both are gated:
+The model calls `edit_file` (exact-match `old`/`new`) or `write_file`
+(full contents). Both are gated:
 
 ```
 ============================================================
@@ -391,24 +434,13 @@ edit_file app.js
 Proceed? [y]es / [n]o / [a]ll (session) :
 ```
 
-- `y` — proceed with this call.
-- `n` (or anything else) — refuse. The model receives a
-  `Permission denied by user` string and can adapt — propose a different
-  edit, a different file, or ask you what to do. The file is left
-  untouched.
-- `a` — proceed **and** disable approval prompts for the rest of the
-  session (same as `/auto`).
+- `y` — proceed.
+- `n` — refuse. The model gets `Permission denied by user` and adapts.
+- `a` — proceed and disable prompts for the session.
 
-Safety rails baked into the write tools:
-
-- `write_file` creates parent directories and overwrites existing files.
-- `edit_file` refuses if `old` appears zero times **or more than once** —
-  no silent replace of every occurrence. Include more context to
-  disambiguate.
-- Writes to `.env`, `.env.*`, and inside `.git/` are refused.
-- Binary files (detected by a null byte in the first 8 KB) are refused.
-- Writes outside the project root (via `../` or absolute paths) are
-  refused.
+Safety rails: `edit_file` refuses if `old` appears 0 or >1 times; `.env*`
+and `.git/**` writes are refused; binaries are refused; writes outside
+the project root are refused.
 
 ### Running a shell command
 
@@ -416,18 +448,9 @@ Safety rails baked into the write tools:
 > run git status
 ```
 
-The model calls `run_shell`, which runs the command in the project root
-and returns stdout+stderr (truncated to ~10k chars). Default timeout is
-30 seconds, max 120.
-
-The shell is `cmd.exe` on Windows and `/bin/sh` on Unix. Kri tells the
-model which one it has, and when a command fails with
-`is not recognized` / `command not found`, the output includes a hint
-pointing at the platform-appropriate alternative.
-
-> **Heads up:** `run_shell` prompts for approval before executing.
-> There is still **no denylist or sandbox** — that lands in Step 9.
-> Anything you approve actually runs.
+`run_shell` runs the command in the project root. Default timeout 30s,
+max 120s. Output truncated to ~10k chars. Prompts for approval. There
+is **no denylist or sandbox yet** — that lands in Step 9.
 
 ### Commands
 
@@ -436,7 +459,9 @@ pointing at the platform-appropriate alternative.
 | `/exit`, `/quit` | Leave (saves the current session) |
 | `/new` | Start a fresh session (saves the current one first) |
 | `/reset` | Alias for `/new` |
-| `/compact` | Compact the current context, printing before/after tokens |
+| `/compact` | Compact the current context |
+| `/todo` | Show current todos |
+| `/todo clear` | Clear todos |
 | `/login [provider]` | Store an API key in `~/.kri/auth.json` |
 | `/model` | List live models for the current provider |
 | `/model <id>` | Switch model on the current provider |
@@ -447,31 +472,23 @@ pointing at the platform-appropriate alternative.
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
 
-`/auto` prints its new state. When it's ON, `write_file`, `edit_file`,
-and `run_shell` execute without prompting for the rest of the session —
-all other safety rails (sandbox, protected files, ambiguous-edit check,
-timeout, output caps) still apply. Pressing `a` at any approval prompt
-has the same effect.
-
 ## Tools
-
-Currently registered:
 
 | Tool | Purpose | Approval |
 |---|---|---|
-| `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. Returns up to 20,000 characters. | no |
-| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `.kri`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. | no |
-| `search` | Regex search across files. Uses `rg` if on PATH, else a pure-Python walk. Returns `file:line: match`, capped at ~50 matches. Optional `glob` filter. Same skip list as `list_dir`. | no |
-| `run_shell` | Run a shell command in the project root. Default timeout 30s, max 120s. Output truncated to ~10k chars. | **yes** |
-| `write_file` | Create or overwrite a UTF-8 text file. Refuses `.env*`, `.git/**`, binaries, and anything outside the project root. | **yes** |
-| `edit_file` | Exact-match string replace. `old` must appear exactly once or the call is refused. | **yes** |
+| `read_file` | Read UTF-8 text from the project. Sandboxed. Tracks reads for stale detection. | no |
+| `list_dir` | List files/dirs under a path. Skips `.git`, `.kri`, common build dirs. | no |
+| `search` | Regex search via `rg` or Python walk. | no |
+| `run_shell` | Run shell command in project root. | **yes** |
+| `write_file` | Create or overwrite a file. Refuses `.env*`, `.git/**`, binaries. | **yes** |
+| `edit_file` | Exact-match string replace. `old` must be unique. | **yes** |
+| `todo_read` | Read current task todo list. | no |
+| `todo_write` | Replace task todo list. | no |
 
-To add a tool, create a `Tool` subclass in `kri/tools.py` with a
-`name`, `description`, `parameters` (JSON Schema), and `run(**kwargs)`
-method, then register it in `kri/__main__.py`. If it needs approval,
-set `requires_approval = True` and override `preview()` for a readable
-summary. Override `validate()` to reject obvious mistakes before the
-user is prompted.
+To add a tool, create a `Tool` subclass in `kri/tools.py` with `name`,
+`description`, `parameters`, and `run(**kwargs)`, then register it in
+`kri/__main__.py`. Set `requires_approval = True` and override
+`preview()` if it needs a prompt.
 
 ## Project layout
 
@@ -486,16 +503,16 @@ kri-code/
     ├── llm.py           thin wrapper around the chat endpoint
     ├── providers.py     known providers (base URL, env key, fallback model)
     ├── state.py         ~/.kri/auth.json + ~/.kri/settings.json
+    ├── project.py       git context, file tracker, todo storage
     ├── session.py       session persistence (project-local .kri/sessions)
     ├── context.py       token estimation + context compaction
-    ├── tools.py         tool registry + read_file, list_dir, search,
-    │                    run_shell, write_file, edit_file
-    └── agent.py         the agent loop
+    ├── tools.py         tool registry + 8 tools
+    └── agent.py         the agent loop + context slot management
 ```
 
 - **Global state** lives in `~/.kri/` (auth, settings).
 - **Sessions** live in `.kri/sessions/` under the project root.
-- **`.env`** sits at the repo root (or the current directory).
+- **Todos** live in `.kri/todos.json` under the project root.
 
 ## Design notes
 
@@ -509,35 +526,35 @@ kri-code/
   same gate; a denylist and secret redaction land in Step 9.
 - **A turn cap** stops the model from looping forever.
 - **Validation before prompting.** `Registry.run` calls `validate()`
-  first, so users are never asked to approve an obviously-bad call
-  (bad path, missing file, ambiguous edit).
+  first, so users are never asked to approve an obviously-bad call.
 - **Platform awareness.** The model is told which OS and shell it's on,
-  and shell failures include a hint. Smaller models still sometimes
-  reach for `ls` — the hint gets them unstuck.
+  and shell failures include a hint.
 - **Sessions live with the project.** `.kri/sessions/` is under the cwd
-  because sessions reference paths relative to that project — resuming
-  one from a different project would be misleading.
-- **The agent and the session share the messages list.** `agent.messages`
-  and `session.messages` are the same Python list, so appends in the
-  loop are immediately visible to `session.save()`, and in-place
-  compaction persists correctly.
-- **Compaction is honest about what it loses.** The summary note says
-  tool details were omitted, so the model knows it might need to
-  re-fetch. The system prompt and the most recent turns are always kept
-  verbatim — a compaction is never allowed to drop the current task.
-- **No hardcoded model catalog.** Model lists change constantly. `/model`
-  queries the provider's `/v1/models` endpoint live. The `providers.py`
-  table only carries what can't be fetched from the API: base URL, env
-  var name, and a fallback model for when the list isn't reachable.
+  because sessions reference paths relative to that project.
+- **The agent and the session share the messages list.** Appends flow
+  both ways; compaction persists correctly.
+- **Compaction is honest about what it loses.** Summary notes say tool
+  details were omitted. The system prompt, dynamic slots, and most
+  recent turns are always kept verbatim.
+- **No hardcoded model catalog.** `/model` queries the live list via
+  `/v1/models`. `providers.py` carries only base URL, env var, and a
+  fallback model.
 - **Credential precedence is per-field.** CLI flag → `~/.kri` state →
-  env → default. Setting `--model` for one run doesn't overwrite your
-  saved default.
-- **`/login` is a one-time cost.** After that, `kri` finds your key from
-  `~/.kri/auth.json` regardless of folder, shell, or session.
+  env → default.
+- **`/login` is a one-time cost.** After that, `kri` finds your key
+  from `~/.kri/auth.json` regardless of folder.
 - **`/thinking` is safe by construction.** We always send
-  `reasoning_effort` when a level is set and fall back once if the model
-  rejects it. No upfront "does this model support thinking?" check —
-  that would require a hardcoded flag.
+  `reasoning_effort` when a level is set and fall back once if the
+  model rejects it.
+- **Project context is refreshed per turn, not frozen at session
+  start.** If you switch branches between turns, the model sees the new
+  branch. Cost is a few git subprocesses per turn.
+- **Stale-read detection records writes too.** `edit_file` and
+  `write_file` update the tracker, so a file the agent just modified
+  isn't falsely flagged stale on the next turn.
+- **Todo tools don't require approval.** They touch agent state
+  (`.kri/todos.json`), not user code — the same class of thing as
+  session files, which are also unapproved.
 
 ## License
 

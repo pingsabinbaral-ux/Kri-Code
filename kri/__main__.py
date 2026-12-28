@@ -4,15 +4,17 @@ import argparse
 import sys
 from pathlib import Path
 
-from .agent import Agent, SYSTEM_PROMPT
+from .agent import Agent, PROJECT_PREFIX, STALE_PREFIX, SYSTEM_PROMPT
 from .config import Config, build_config
 from .context import compact_in_place, estimate_tokens
 from .llm import LLM
-from .providers import (
-    PROVIDERS,
-    fallback_model,
-    provider_name,
+from .project import (
+    FileTracker,
+    format_todos,
+    load_todos,
+    save_todos,
 )
+from .providers import PROVIDERS, provider_name
 from .session import Session, SessionStore
 from .state import (
     VALID_THINKING,
@@ -29,20 +31,42 @@ from .tools import (
     Registry,
     RunShellTool,
     SearchTool,
+    TodoReadTool,
+    TodoWriteTool,
     WriteFileTool,
 )
 
 
+_DYNAMIC_PREFIXES = (PROJECT_PREFIX, STALE_PREFIX)
+
+
 def _ensure_system_prompt(messages: list[dict]) -> None:
+    """Ensure messages[0] is the current primary system prompt.
+
+    Dynamic slots ([Project context], [Stale reads]) are inserted at
+    index 1+, so index 0 is normally the primary prompt. If for some
+    reason a dynamic slot landed at index 0 (corrupted session, manual
+    edit), insert fresh primary ahead of it rather than clobbering.
+    """
     if messages and messages[0].get("role") == "system":
-        messages[0] = {"role": "system", "content": SYSTEM_PROMPT}
+        content = str(messages[0].get("content", ""))
+        if content.startswith(_DYNAMIC_PREFIXES):
+            messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+        else:
+            messages[0] = {"role": "system", "content": SYSTEM_PROMPT}
     else:
         messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
 
 
-def _build_agent(session: Session, llm: LLM, registry: Registry) -> Agent:
+def _build_agent(
+    session: Session,
+    llm: LLM,
+    registry: Registry,
+    root: Path,
+    tracker: FileTracker,
+) -> Agent:
     _ensure_system_prompt(session.messages)
-    agent = Agent(llm, registry)
+    agent = Agent(llm, registry, root=root, tracker=tracker)
     agent.messages = session.messages
     return agent
 
@@ -55,7 +79,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--api-key", dest="api_key",
                    help="API key (overrides auth.json and env).")
     p.add_argument("--base-url", dest="base_url",
-                   help="Base URL (overrides env and catalog).")
+                   help="Base URL (overrides env and providers).")
     p.add_argument("--model", dest="model",
                    help="Model ID (overrides settings.json and env).")
     p.add_argument("--provider", dest="provider",
@@ -79,13 +103,17 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     root = Path.cwd()
+    tracker = FileTracker(root)
+
     registry = Registry()
-    registry.register(ReadFileTool(root))
+    registry.register(ReadFileTool(root, tracker=tracker))
     registry.register(ListDirTool(root))
     registry.register(SearchTool(root))
     registry.register(RunShellTool(root))
-    registry.register(WriteFileTool(root))
-    registry.register(EditFileTool(root))
+    registry.register(WriteFileTool(root, tracker=tracker))
+    registry.register(EditFileTool(root, tracker=tracker))
+    registry.register(TodoReadTool(root))
+    registry.register(TodoWriteTool(root))
 
     store = SessionStore(root)
     resumed = False
@@ -95,7 +123,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         session = store.new()
 
-    agent = _build_agent(session, LLM(cfg), registry)
+    agent = _build_agent(session, LLM(cfg), registry, root, tracker)
 
     print(f"Kri Code — {cfg.provider}/{cfg.model} @ {cfg.base_url}")
     if cfg.thinking_level != "off":
@@ -115,8 +143,8 @@ def main(argv: list[str] | None = None) -> None:
     print()
     print(
         "Type a message. "
-        "/exit quits · /new · /compact · /login · /model · /thinking · "
-        "/status · /auto · /sessions · /resume <id>"
+        "/exit quits · /new · /compact · /todo · /login · /model · "
+        "/thinking · /status · /auto · /sessions · /resume <id>"
     )
 
     def save_if_content() -> None:
@@ -160,6 +188,15 @@ def main(argv: list[str] | None = None) -> None:
             _cmd_status(cfg, session, agent.llm)
             continue
 
+        if line == "/todo":
+            print(format_todos(load_todos(root)))
+            continue
+
+        if line == "/todo clear":
+            save_todos(root, [])
+            print("(todos cleared)")
+            continue
+
         if line == "/compact":
             before = estimate_tokens(agent.messages)
             did = compact_in_place(agent.messages)
@@ -176,7 +213,7 @@ def main(argv: list[str] | None = None) -> None:
         if line in ("/new", "/reset"):
             save_if_content()
             session = store.new()
-            agent = _build_agent(session, LLM(cfg), registry)
+            agent = _build_agent(session, LLM(cfg), registry, root, tracker)
             print("(new session — saved after the next turn)")
             continue
 
@@ -203,7 +240,7 @@ def main(argv: list[str] | None = None) -> None:
                 continue
             save_if_content()
             session = target
-            agent = _build_agent(session, LLM(cfg), registry)
+            agent = _build_agent(session, LLM(cfg), registry, root, tracker)
             print(f"(resumed {session.id} — {len(session.messages)} msgs, "
                   f"~{estimate_tokens(session.messages)} tokens)")
             continue

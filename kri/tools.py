@@ -7,6 +7,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .project import (
+    FileTracker,
+    Todo,
+    format_todos,
+    load_todos,
+    save_todos,
+)
+
 
 def platform_hint() -> str:
     """One-line OS/shell description, shared by system prompt + shell tool."""
@@ -29,7 +37,6 @@ def platform_hint() -> str:
 
 
 def _shell_failure_hint(output: str) -> str:
-    """Return a hint string when the output looks like 'command not found'."""
     lower = output.lower()
     if "is not recognized" not in lower and "command not found" not in lower:
         return ""
@@ -49,11 +56,9 @@ class Tool:
     requires_approval: bool = False
 
     def validate(self, args: dict) -> str | None:
-        """Pre-flight check. Return an error string to reject the call."""
         return None
 
     def preview(self, args: dict) -> str:
-        """Human-readable summary shown before asking for approval."""
         parts = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return f"{self.name}({parts})"
 
@@ -62,7 +67,6 @@ class Tool:
 
 
 def _sandbox(root: Path, path: str) -> tuple[Path | None, str | None]:
-    """Resolve `path` relative to `root`, refusing anything outside."""
     target = (root / path).resolve()
     try:
         target.relative_to(root)
@@ -79,7 +83,6 @@ def _skipped(name: str) -> bool:
 
 
 def _protected_write_reason(root: Path, target: Path) -> str | None:
-    """Refuse writes to .env* and inside .git/."""
     name = target.name
     if name == ".env" or name.startswith(".env."):
         return "Error: writes to .env files are not allowed."
@@ -93,7 +96,6 @@ def _protected_write_reason(root: Path, target: Path) -> str | None:
 
 
 def _looks_binary(path: Path) -> bool:
-    """Cheap binary check: null byte in the first 8 KB."""
     try:
         with path.open("rb") as f:
             chunk = f.read(8192)
@@ -116,12 +118,12 @@ class ReadFileTool(Tool):
         "required": ["path"],
     }
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, tracker: FileTracker | None = None):
         self.root = root.resolve()
+        self.tracker = tracker
 
     def run(self, path: str) -> str:
         target = (self.root / path).resolve()
-        # Sandbox: don't let the model read outside the project.
         try:
             target.relative_to(self.root)
         except ValueError:
@@ -131,9 +133,15 @@ class ReadFileTool(Tool):
         if target.is_dir():
             return f"Error: '{path}' is a directory."
         try:
-            return target.read_text(encoding="utf-8")[:20_000]
+            content = target.read_text(encoding="utf-8")[:20_000]
         except UnicodeDecodeError:
             return f"Error: '{path}' is not UTF-8 text."
+        if self.tracker is not None:
+            try:
+                self.tracker.record(path, target.stat().st_mtime)
+            except OSError:
+                pass
+        return content
 
 
 class ListDirTool(Tool):
@@ -457,8 +465,9 @@ class WriteFileTool(Tool):
     }
     requires_approval = True
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, tracker: FileTracker | None = None):
         self.root = root.resolve()
+        self.tracker = tracker
 
     def validate(self, args: dict) -> str | None:
         path = args.get("path", "")
@@ -504,6 +513,11 @@ class WriteFileTool(Tool):
             target.write_text(content, encoding="utf-8")
         except OSError as e:
             return f"Error: could not write '{path}': {e}"
+        if self.tracker is not None:
+            try:
+                self.tracker.record(path, target.stat().st_mtime)
+            except OSError:
+                pass
         return f"Wrote {len(content)} chars to {path}."
 
 
@@ -527,8 +541,9 @@ class EditFileTool(Tool):
     }
     requires_approval = True
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, tracker: FileTracker | None = None):
         self.root = root.resolve()
+        self.tracker = tracker
 
     def validate(self, args: dict) -> str | None:
         path = args.get("path", "")
@@ -603,7 +618,94 @@ class EditFileTool(Tool):
             target.write_text(new_text, encoding="utf-8")
         except OSError as e:
             return f"Error: could not write '{path}': {e}"
+        if self.tracker is not None:
+            try:
+                self.tracker.record(path, target.stat().st_mtime)
+            except OSError:
+                pass
         return f"Edited {path}: replaced {len(old)} chars with {len(new)} chars."
+
+
+class TodoReadTool(Tool):
+    name = "todo_read"
+    description = (
+        "Read the current task todo list for this project. Use this to "
+        "check what you've already planned and what's been completed."
+    )
+    parameters = {"type": "object", "properties": {}, "required": []}
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def run(self) -> str:
+        return format_todos(load_todos(self.root))
+
+
+class TodoWriteTool(Tool):
+    name = "todo_write"
+    description = (
+        "Replace the task todo list. Pass the FULL list each time — the "
+        "previous list is overwritten. Each item: {text, status}. status is "
+        "one of 'pending', 'in_progress', 'completed' (default 'pending'). "
+        "Use this to track a multi-step task; update statuses as you go. "
+        "Pass an empty list to clear."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "todos": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "completed"],
+                        },
+                    },
+                    "required": ["text"],
+                },
+                "description": "The full todo list.",
+            },
+        },
+        "required": ["todos"],
+    }
+    requires_approval = False  # agent state, not user code
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def validate(self, args: dict) -> str | None:
+        todos = args.get("todos")
+        if not isinstance(todos, list):
+            return "Error: 'todos' must be a list."
+        for i, item in enumerate(todos):
+            if not isinstance(item, dict):
+                return f"Error: todos[{i}] must be an object."
+            if not isinstance(item.get("text"), str) or not item["text"].strip():
+                return f"Error: todos[{i}].text must be a non-empty string."
+            st = item.get("status", "pending")
+            if st not in ("pending", "in_progress", "completed"):
+                return (
+                    f"Error: todos[{i}].status must be one of "
+                    "pending, in_progress, completed."
+                )
+        return None
+
+    def run(self, todos: list) -> str:
+        objs = [
+            Todo(
+                id=i,
+                text=item["text"],
+                status=item.get("status", "pending"),
+            )
+            for i, item in enumerate(todos, 1)
+        ]
+        save_todos(self.root, objs)
+        if not objs:
+            return "Cleared todos."
+        return f"Saved {len(objs)} todos."
 
 
 class Registry:
