@@ -70,6 +70,8 @@ class State:
     default_provider: str | None = None
     default_model: str | None = None
     default_thinking: str = "off"
+    agent_depth: int | None = None
+    max_agents: int | None = None
 
     def api_key(self, provider: str) -> str | None:
         info = self.providers.get(provider)
@@ -91,6 +93,8 @@ def load_state() -> State:
         default_provider=settings.get("defaultProvider"),
         default_model=settings.get("defaultModel"),
         default_thinking=settings.get("defaultThinkingLevel") or "off",
+        agent_depth=settings.get("agentDepth"),
+        max_agents=settings.get("maxAgents"),
     )
     if st.default_thinking not in VALID_THINKING:
         st.default_thinking = "off"
@@ -114,6 +118,8 @@ def save_settings(state: State) -> None:
         "defaultProvider": state.default_provider,
         "defaultModel": state.default_model,
         "defaultThinkingLevel": state.default_thinking,
+        "agentDepth": state.agent_depth,
+        "maxAgents": state.max_agents,
     }
     _settings_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
 

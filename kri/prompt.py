@@ -26,7 +26,8 @@ COMMANDS = {
     "/thinking": "off, low, medium or high",
     "/status": "provider, model, key and session",
     "/auto": "toggle approval prompts for this session",
-    "/verbose": "toggle full tool output",
+    "/verbose": "toggle full tool output (on by default)",
+    "/agents": "subagent limits: /agents max <n> | depth <n>",
 }
 
 
@@ -46,6 +47,8 @@ def complete(text: str, root: Path, session_ids=lambda: []) -> tuple[str, list[s
         options = [f"@{p}" for p in PROVIDERS]
     elif command == "/resume":
         options = session_ids()
+    elif command == "/agents":
+        options = ["max", "depth"]
     elif command == "/todo":
         options = ["clear"]
     if options is not None:

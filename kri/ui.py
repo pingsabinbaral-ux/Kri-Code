@@ -12,10 +12,12 @@ import time
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _STYLES = {
     "dim": "2", "bold": "1", "red": "31", "green": "32",
-    "yellow": "33", "cyan": "36",
+    "yellow": "33", "cyan": "36", "blue": "34", "magenta": "35",
 }
 _SUMMARY_KEYS = ("path", "command", "query", "name", "task")
 DIFF_LINES = 80
+RESULT_LINES = 40
+_SPIN_COLORS = ("cyan", "blue", "magenta", "yellow", "green")
 
 
 def safe(text: str) -> str:
@@ -60,7 +62,7 @@ def flush_typeahead() -> None:
 
 
 class UI:
-    def __init__(self, verbose: bool = False):
+    def __init__(self, verbose: bool = True):
         self.verbose = verbose
         # A cp1252 console must not crash on a symbol it can't draw.
         try:
@@ -97,12 +99,12 @@ class UI:
             sys.stdout.flush()
             self._status_width = 0
 
-    def _status(self, text: str) -> None:
+    def _status(self, text: str, style: str = "dim") -> None:
         if not self.tty or self._streaming:
             return
         text = text[: shutil.get_terminal_size().columns - 1]
         self.clear_status()
-        sys.stdout.write(self.paint("dim", text))
+        sys.stdout.write(self.paint(style, text))
         sys.stdout.flush()
         self._status_width = len(text)
 
@@ -122,7 +124,8 @@ class UI:
         elapsed = time.monotonic() - self._wait_started
         frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if self.unicode else "|/-\\"
         frame = frames[int(elapsed * 10) % len(frames)]
-        self._status(f"{frame} thinking... {int(elapsed)}s")
+        color = _SPIN_COLORS[int(elapsed * 3) % len(_SPIN_COLORS)]
+        self._status(f"{frame} thinking... {int(elapsed)}s", color)
 
     def progress(self, elapsed: float) -> None:
         """Called while a shell command runs."""
@@ -134,7 +137,7 @@ class UI:
             self.clear_status()
             self._streaming = kind
         chunk = safe(chunk)
-        sys.stdout.write(self.paint("dim", chunk) if kind == "reasoning" else chunk)
+        sys.stdout.write(self.paint("magenta", chunk) if kind == "reasoning" else chunk)
         sys.stdout.flush()
 
     def text(self, chunk: str) -> None:
@@ -151,7 +154,7 @@ class UI:
 
     # --- tools ------------------------------------------------------------
 
-    def tool_call(self, name: str, args: dict, nested: bool = False) -> None:
+    def tool_call(self, name: str, args: dict, nested: int = 0) -> None:
         summary = ""
         if isinstance(args, dict):
             summary = next(
@@ -163,16 +166,18 @@ class UI:
         if len(summary) > 70 and not self.verbose:
             summary = summary[:67] + "..."
         mark = "⏺" if self.unicode else "*"
-        pad = "    " if nested else ""
+        pad = "    " * nested
         self.line(f"{pad}{self.paint('cyan', mark)} {name}({summary})")
 
-    def tool_result(self, result: str, nested: bool = False) -> None:
-        pad = ("    " if nested else "") + "  " + ("⎿ " if self.unicode else "> ")
+    def tool_result(self, result: str, nested: int = 0) -> None:
+        pad = "    " * nested + "  " + ("⎿ " if self.unicode else "> ")
         lines = safe(result).splitlines() or [""]
         failed = result.startswith(("Error", "Permission denied"))
         if self.verbose:
-            for row in lines:
+            for row in lines[:RESULT_LINES]:
                 self.line(pad + row, "red" if failed else "dim")
+            if len(lines) > RESULT_LINES:
+                self.line(f"{pad}... {len(lines) - RESULT_LINES} more lines", "yellow")
         elif failed:
             self.line(pad + lines[0][:200], "red")
         else:

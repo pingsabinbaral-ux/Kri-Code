@@ -5,9 +5,8 @@ counting), otherwise falls back to `chars // 4`. Compaction replaces
 older turns with a compact system note, keeping the primary system
 prompt and the most recent turns verbatim.
 
-The threshold is `DEFAULT_LIMIT_TOKENS`, overridable via the
-`KRI_CONTEXT_LIMIT` environment variable. 10,000 tokens ≈ 40,000 chars
-is conservative for small models and safe on larger ones.
+The threshold is 64,000 tokens, overridable via the `KRI_CONTEXT_LIMIT`
+environment variable. Lower it for small models.
 """
 
 from __future__ import annotations
@@ -38,7 +37,15 @@ except Exception:  # ImportError, or tiktoken init failure
 
 # --- Configuration --------------------------------------------------------
 
-DEFAULT_LIMIT_TOKENS = int(os.environ.get("KRI_CONTEXT_LIMIT", "10000"))
+DEFAULT_LIMIT_TOKENS = 64_000
+
+
+def context_limit() -> int:
+    """Read on each use, so a value from .env (loaded later) is honoured."""
+    try:
+        return max(1000, int(os.environ["KRI_CONTEXT_LIMIT"]))
+    except (KeyError, ValueError):
+        return DEFAULT_LIMIT_TOKENS
 KEEP_RECENT_TURNS = 3
 SUMMARY_NOTE_MAX_CHARS = 3000
 COMPACTED_PREFIX = "[Compacted context]"
@@ -65,8 +72,8 @@ def estimate_tokens(messages: list[dict]) -> int:
     return total
 
 
-def over_threshold(messages: list[dict], limit: int = DEFAULT_LIMIT_TOKENS) -> bool:
-    return estimate_tokens(messages) > limit
+def over_threshold(messages: list[dict], limit: int | None = None) -> bool:
+    return estimate_tokens(messages) > (limit or context_limit())
 
 
 def split_turns(messages: list[dict]) -> list[list[dict]]:
@@ -93,7 +100,7 @@ def split_turns(messages: list[dict]) -> list[list[dict]]:
 
 def compact_in_place(
     messages: list[dict],
-    limit: int = DEFAULT_LIMIT_TOKENS,
+    limit: int | None = None,
     keep_recent: int = KEEP_RECENT_TURNS,
 ) -> bool:
     """Compact `messages` in place if over `limit`. Returns True if compacted.

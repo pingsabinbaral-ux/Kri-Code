@@ -156,7 +156,7 @@ KRI_MODEL=your-model-id
 | `KRI_API_KEY` | yes | API key for your endpoint. |
 | `KRI_BASE_URL` | no | Base URL of an OpenAI-compatible API. Defaults to `https://api.openai.com/v1`. |
 | `KRI_MODEL` | no | Model ID served by that endpoint. Defaults to `gpt-4o-mini`. |
-| `KRI_CONTEXT_LIMIT` | no | Context size threshold for compaction (tokens). Defaults to `10000`. |
+| `KRI_CONTEXT_LIMIT` | no | Context size threshold for compaction (tokens). Defaults to `64000`. |
 | `KRI_THINKING` | no | Default thinking level (`off`/`low`/`medium`/`high`). |
 
 `.env` is **never committed** — keep it out of git. `.env.example`
@@ -445,7 +445,7 @@ assistant message, every round trip. Kri keeps this under control with
   token count of the message list (`tiktoken` if installed, otherwise
   `chars // 4`).
 - **Automatic trigger.** If adding your new message would push the
-  total over `KRI_CONTEXT_LIMIT` (default **10,000 tokens**), Kri
+  total over `KRI_CONTEXT_LIMIT` (default **64,000 tokens**), Kri
   compacts *before* appending your message. You'll see a line like
   `(auto-compacted: 12400 -> 3100 tokens)`.
 - **Manual trigger.** `/compact` compacts immediately.
@@ -566,7 +566,8 @@ There is no OS-level sandbox.
 | `/sessions` | List saved sessions (`*` marks the current one) |
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
-| `/verbose` | Toggle full tool output (or start with `--verbose`) |
+| `/verbose` | Toggle full tool output (on by default; `--quiet` starts collapsed) |
+| `/agents [max\|depth <n>]` | Show or set subagent limits (default 8 per request, depth 2) |
 | `/help` | List commands |
 
 **Keys:** Up/Down history, Ctrl+R search, Tab completes commands and paths,
@@ -593,15 +594,6 @@ To add a tool, create a `Tool` subclass in `kri/tools.py` with `name`,
 `description`, `parameters`, and `run(**kwargs)`, then register it in
 `kri/__main__.py`. Set `requires_approval = True` and override
 `preview()` if it needs a prompt.
-
-## Tests
-
-```bash
-pip install -e ".[test]"
-python -m pytest
-```
-
-No test runs a shell command: execution is replaced with a stub.
 
 ## Project layout
 
@@ -693,9 +685,9 @@ kri-code/
 - **Subagents don't pollute the transcript.** Each subagent has its own
   message list that's discarded after its final reply. The main agent
   sees only the summary.
-- **Subagent depth is capped structurally.** The sub-registry doesn't
-  include `ask_subagent`, so recursion is impossible. The `depth` field
-  on `Agent` is defense-in-depth for future changes.
+- **Subagents can nest, within limits.** A subagent below the depth limit
+  gets `ask_subagent`; a per-request cap bounds the total. Turns are set
+  with `KRI_MAX_TURNS` (100) and `KRI_SUBAGENT_TURNS` (25).
 
 ## License
 

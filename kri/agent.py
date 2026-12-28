@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 from .context import compact_in_place, estimate_tokens, over_threshold
+from .limits import Limits, env_int
 from .llm import LLM
 from .project import FileTracker, format_todos, git_context, load_todos
 from .redact import redact
@@ -11,6 +12,7 @@ from .tools import (
     ReadFileTool,
     Registry,
     SearchTool,
+    SubagentTool,
     platform_hint,
 )
 
@@ -59,9 +61,8 @@ Rules:
 
 Be concise. If you don't know something, say so."""
 
-MAX_TURNS = 12
-SUBAGENT_MAX_TURNS = 8
-MAX_SUBAGENT_DEPTH = 1
+MAX_TURNS = 100
+SUBAGENT_MAX_TURNS = 25
 
 PROJECT_PREFIX = "[Project context]"
 STALE_PREFIX = "[Stale reads]"
@@ -72,7 +73,8 @@ SUBAGENT_SYSTEM_PROMPT = f"""You are a scoped subagent inside the Kri Code harne
 {platform_hint()}
 
 You have read-only tools: read_file, list_dir, search. Do NOT attempt to
-modify files or run shell commands — you don't have those tools.
+modify files or run shell commands — you don't have those tools. If you also
+have ask_subagent, use it only to split off a clearly separate part.
 
 Your job: answer the task you were given, concisely. Explore as needed,
 then give a direct answer. The main agent will see only your final reply,
@@ -90,7 +92,10 @@ class Agent:
         tracker: FileTracker | None = None,
         depth: int = 0,
         ui=None,
+        limits: Limits | None = None,
     ):
+        self.limits = limits or Limits()
+        self._spawned = 0
         self.ui = ui
         self.llm = llm
         self.registry = registry
@@ -168,33 +173,40 @@ class Agent:
         for i in sorted(to_remove, reverse=True):
             self.messages.pop(i)
 
-    def run_subagent(self, task: str, max_turns: int = SUBAGENT_MAX_TURNS) -> str:
+    def run_subagent(self, task: str, depth: int = 1) -> str:
         """Run a scoped task in a separate message context.
 
-        The subagent gets:
-          - its own message list (nothing leaks into the main transcript)
-          - a restricted registry (read-only tools only)
-          - its own system prompt
-          - a turn cap
+        The subagent gets its own message list, its own system prompt, a
+        turn cap and read-only tools. Only its final reply is returned.
 
-        Only the final text reply is returned to the caller.
-
-        Nested subagents are blocked two ways: the depth check here, and
-        the fact that the sub-registry below does not include the
-        SubagentTool. Either one alone would prevent recursion.
+        `depth` is 1 for a subagent of the main agent. A subagent below the
+        depth limit also gets `ask_subagent`, so it can delegate further.
+        `limits.max_agents` bounds the total per user request, which stops
+        a tree of agents from multiplying without end.
         """
-        if self.depth >= MAX_SUBAGENT_DEPTH:
+        if depth > self.limits.depth:
             return "Error: subagent depth limit reached."
         if self.root is None:
             return "Error: no project root; cannot run a subagent."
+        if self._spawned >= self.limits.max_agents:
+            return (
+                f"Error: the limit of {self.limits.max_agents} subagents for "
+                "this request is used up. Continue without another one."
+            )
+        self._spawned += 1
 
         sub_registry = Registry(
-            root=self.root, audit=self.registry.audit, agent_name="subagent",
-            ui=self.ui,
+            root=self.root, audit=self.registry.audit,
+            agent_name=f"subagent{depth}", ui=self.ui, depth=depth,
         )
         sub_registry.register(ReadFileTool(self.root))
         sub_registry.register(ListDirTool(self.root))
         sub_registry.register(SearchTool(self.root))
+        if depth < self.limits.depth:
+            sub_registry.register(SubagentTool(
+                lambda subtask: self.run_subagent(subtask, depth + 1)
+            ))
+        max_turns = env_int("KRI_SUBAGENT_TURNS", SUBAGENT_MAX_TURNS)
 
         messages: list[dict] = [
             {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT},
@@ -250,6 +262,7 @@ class Agent:
     def run(self, user_input: str) -> str:
         # Refresh project context + stale reads before anything else, so
         # compaction sees fresh slots and the model gets current state.
+        self._spawned = 0
         self._refresh_system_context()
 
         safe_input = redact(user_input, self.root)
@@ -311,7 +324,7 @@ class Agent:
         self.messages.append({"role": "assistant", "content": content})
 
     def _loop(self) -> str:
-        for _ in range(MAX_TURNS):
+        for _ in range(env_int("KRI_MAX_TURNS", MAX_TURNS)):
             msg = self._chat()
 
             if not msg.tool_calls:

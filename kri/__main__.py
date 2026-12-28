@@ -5,10 +5,11 @@ import getpass
 import sys
 from pathlib import Path
 
-from .agent import Agent, PROJECT_PREFIX, STALE_PREFIX, SYSTEM_PROMPT
+from .agent import Agent, MAX_TURNS, PROJECT_PREFIX, STALE_PREFIX, SYSTEM_PROMPT
 from .audit import AuditLog
 from .config import Config, build_config
-from .context import compact_in_place, estimate_tokens
+from .context import compact_in_place, context_limit, estimate_tokens
+from .limits import MAX_AGENTS, MAX_DEPTH, Limits, env_int
 from .llm import LLM
 from .project import (
     FileTracker,
@@ -73,10 +74,12 @@ def _build_agent(
     root: Path,
     tracker: FileTracker,
     ui: UI | None = None,
+    limits: Limits | None = None,
 ) -> Agent:
     _ensure_system_prompt(session.messages)
     redact_messages(session.messages, root)  # older sessions may hold secrets
-    agent = Agent(llm, registry, root=root, tracker=tracker, ui=ui)
+    agent = Agent(llm, registry, root=root, tracker=tracker, ui=ui,
+                  limits=limits)
     agent.messages = session.messages
     return agent
 
@@ -96,8 +99,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="Provider key (e.g. openai, nvidia, groq, ollama).")
     p.add_argument("--thinking", dest="thinking", choices=VALID_THINKING,
                    help="Thinking level (overrides settings.json and env).")
-    p.add_argument("--verbose", action="store_true",
-                   help="Show full tool output.")
+    p.add_argument("--quiet", action="store_true",
+                   help="Collapse tool output to one line.")
     return p.parse_args(argv)
 
 
@@ -115,7 +118,12 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     root = Path.cwd().resolve()
-    ui = UI(verbose=args.verbose)
+    ui = UI(verbose=not args.quiet)
+    defaults = Limits()
+    limits = Limits(
+        depth=state.agent_depth or defaults.depth,
+        max_agents=state.max_agents or defaults.max_agents,
+    ).clamp()
     tracker = FileTracker(root)
 
     # Keys Kri knows about are redacted wherever they turn up.
@@ -141,7 +149,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         session = store.new()
 
-    agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
+    agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
 
     # Subagent + skill tools. Registered after `agent` exists so the
     # subagent closure captures the current agent — rebinding `agent`
@@ -152,7 +160,6 @@ def main(argv: list[str] | None = None) -> None:
     rc, branch = _run_git(["symbolic-ref", "--short", "HEAD"], root)
     rows = [
         ("model", f"{cfg.provider}/{cfg.model}"),
-        ("endpoint", cfg.base_url),
         ("cwd", str(root)),
         ("branch", branch.strip() if rc == 0 else "(none)"),
     ]
@@ -224,6 +231,9 @@ def main(argv: list[str] | None = None) -> None:
 
             if line == "/status":
                 _cmd_status(cfg, session, agent.llm)
+                print(f"Limits:       context {context_limit()} tokens, "
+                      f"{env_int('KRI_MAX_TURNS', MAX_TURNS)} turns, "
+                      f"{limits.max_agents} subagents, depth {limits.depth}")
                 continue
 
             if line == "/todo":
@@ -251,7 +261,7 @@ def main(argv: list[str] | None = None) -> None:
             if line in ("/new", "/reset"):
                 save_if_content()
                 session = store.new()
-                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
                 print("(new session — saved after the next turn)")
                 continue
 
@@ -278,7 +288,7 @@ def main(argv: list[str] | None = None) -> None:
                     continue
                 save_if_content()
                 session = target
-                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
                 print(f"(resumed {session.id} — {len(session.messages)} msgs, "
                       f"~{estimate_tokens(session.messages)} tokens)")
                 continue
@@ -296,6 +306,10 @@ def main(argv: list[str] | None = None) -> None:
         if line == "/help":
             for name, about in COMMANDS.items():
                 print(f"  {name:<11}{about}")
+            continue
+
+        if line == "/agents" or line.startswith("/agents "):
+            _cmd_agents(line, state, limits)
             continue
 
         if line == "/verbose":
@@ -351,6 +365,23 @@ def _onboard(state: State, cfg: Config, ui: UI) -> None:
             _cmd_login("/login", state, cfg)
     except (EOFError, KeyboardInterrupt):
         print()
+
+
+def _cmd_agents(line: str, state: State, limits: Limits) -> None:
+    parts = line.split()
+    if len(parts) == 3 and parts[1] in ("max", "depth") and parts[2].isdigit():
+        if parts[1] == "max":
+            limits.max_agents = int(parts[2])
+        else:
+            limits.depth = int(parts[2])
+        limits.clamp()
+        state.max_agents, state.agent_depth = limits.max_agents, limits.depth
+        save_settings(state)
+    elif len(parts) != 1:
+        print("Usage: /agents | /agents max <n> | /agents depth <n>")
+        return
+    print(f"Subagents per request: {limits.max_agents} (1-{MAX_AGENTS})")
+    print(f"Nesting depth:         {limits.depth} (1-{MAX_DEPTH})")
 
 
 def _cmd_login(line: str, state: State, cfg: Config) -> None:
@@ -426,7 +457,7 @@ def _cmd_model(line: str, state: State, cfg: Config, llm: LLM) -> None:
             print(f"Current model: {cfg.model}")
             print("Type /model <model-id> to switch anyway.")
             return
-        print(f"Models at {cfg.provider} ({cfg.base_url}):")
+        print(f"Models at {cfg.provider}:")
         for mid in ids:
             mark = " *" if mid == cfg.model else ""
             print(f"  {mid}{mark}")

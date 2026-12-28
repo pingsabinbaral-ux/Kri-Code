@@ -897,8 +897,10 @@ class Registry:
         audit: AuditLog | None = None,
         agent_name: str = "main",
         ui=None,
+        depth: int = 0,
     ):
         self.ui = ui
+        self.depth = depth
         self.root = root.resolve() if root is not None else None
         self.audit = audit
         self.agent_name = agent_name
@@ -969,7 +971,7 @@ class Registry:
         """Run one tool call. The result is redacted and the call logged."""
         outcome, approval, result = "error", "not needed", ""
         key = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-        nested = self.agent_name == "subagent"
+        nested = self.depth
         if self.ui is not None:
             self.ui.tool_call(name, args, nested)
         try:
