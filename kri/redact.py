@@ -108,15 +108,35 @@ def _known_values(root: Path | None) -> set[str]:
     return values
 
 
-def redact(text: str, root: Path | None = None) -> str:
-    """Return `text` with secrets replaced by MARKER."""
+def _apply(text: str, values: list[str]) -> str:
     if not text:
         return text
-    # Longest first, so a value that contains another is replaced whole.
-    for value in sorted(_known_values(root), key=len, reverse=True):
+    for value in values:
         text = text.replace(value, MARKER)
     for pattern in _PATTERNS:
         text = pattern.sub(MARKER, text)
     for pattern in _PARTIAL_PATTERNS:
         text = pattern.sub(lambda m: m.group(1) + MARKER, text)
     return text
+
+
+def _sorted_values(root: Path | None) -> list[str]:
+    # Longest first, so a value that contains another is replaced whole.
+    return sorted(_known_values(root), key=len, reverse=True)
+
+
+def redact(text: str, root: Path | None = None) -> str:
+    """Return `text` with secrets replaced by MARKER."""
+    return _apply(text, _sorted_values(root)) if text else text
+
+
+def redact_messages(messages: list[dict], root: Path | None = None) -> None:
+    """Redact a saved transcript in place (content and tool arguments)."""
+    values = _sorted_values(root)
+    for message in messages:
+        if isinstance(message.get("content"), str) and message.get("role") != "system":
+            message["content"] = _apply(message["content"], values)
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            if isinstance(function.get("arguments"), str):
+                function["arguments"] = _apply(function["arguments"], values)

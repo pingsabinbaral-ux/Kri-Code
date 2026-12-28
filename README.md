@@ -566,6 +566,13 @@ There is no OS-level sandbox.
 | `/sessions` | List saved sessions (`*` marks the current one) |
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
+| `/verbose` | Toggle full tool output (or start with `--verbose`) |
+| `/help` | List commands |
+
+**Keys:** Up/Down history, Ctrl+R search, Tab completes commands and paths,
+Ctrl+J or a trailing `\` adds a line. Ctrl+C cancels the current reply or
+command; press it again to exit. Set `NO_COLOR` to turn colors off.
+At an approval prompt for a file change, `v` shows the whole diff.
 
 ## Tools
 
@@ -587,6 +594,15 @@ To add a tool, create a `Tool` subclass in `kri/tools.py` with `name`,
 `kri/__main__.py`. Set `requires_approval = True` and override
 `preview()` if it needs a prompt.
 
+## Tests
+
+```bash
+pip install -e ".[test]"
+python -m pytest
+```
+
+No test runs a shell command: execution is replaced with a stub.
+
 ## Project layout
 
 ```
@@ -606,6 +622,8 @@ kri-code/
     ├── context.py       token estimation + context compaction
     ├── tools.py         tool registry + 10 tools
     ├── guard.py         shell command denylist
+    ├── ui.py            colors, spinner, tool lines, diffs
+    ├── prompt.py        history, completion, multiline input
     ├── redact.py        secret redaction
     ├── audit.py         tool-call audit log
     └── agent.py         the agent loop + context slot management

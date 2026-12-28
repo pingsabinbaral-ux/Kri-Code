@@ -89,7 +89,9 @@ class Agent:
         root: Path | None = None,
         tracker: FileTracker | None = None,
         depth: int = 0,
+        ui=None,
     ):
+        self.ui = ui
         self.llm = llm
         self.registry = registry
         self.root = root.resolve() if root is not None else None
@@ -187,7 +189,8 @@ class Agent:
             return "Error: no project root; cannot run a subagent."
 
         sub_registry = Registry(
-            root=self.root, audit=self.registry.audit, agent_name="subagent"
+            root=self.root, audit=self.registry.audit, agent_name="subagent",
+            ui=self.ui,
         )
         sub_registry.register(ReadFileTool(self.root))
         sub_registry.register(ListDirTool(self.root))
@@ -200,7 +203,11 @@ class Agent:
 
         for _ in range(max_turns):
             try:
-                msg = self.llm.chat(messages, sub_registry.schema())
+                waiting = {}
+                if self.ui is not None:
+                    self.ui.wait_start()
+                    waiting = {"on_tick": self.ui.wait_tick}
+                msg = self.llm.chat(messages, sub_registry.schema(), **waiting)
             except Exception as e:
                 return f"Error: subagent call failed: {type(e).__name__}: {e}"
 
@@ -245,6 +252,11 @@ class Agent:
         # compaction sees fresh slots and the model gets current state.
         self._refresh_system_context()
 
+        safe_input = redact(user_input, self.root)
+        if safe_input != user_input:
+            print("(a secret in your message was redacted before sending)")
+            user_input = safe_input
+
         # Auto-compact if adding this request would push us over the limit.
         projected = self.messages + [{"role": "user", "content": user_input}]
         if over_threshold(projected):
@@ -255,8 +267,52 @@ class Agent:
 
         self.messages.append({"role": "user", "content": user_input})
 
+        try:
+            return self._loop()
+        except KeyboardInterrupt as e:
+            self._close_interrupted_turn(getattr(e, "partial", ""))
+            raise
+
+    def _chat(self):
+        if self.ui is None:
+            return self.llm.chat(self.messages, self.registry.schema())
+        self.ui.wait_start()
+        try:
+            return self.llm.chat(
+                self.messages,
+                self.registry.schema(),
+                on_text=self.ui.text,
+                on_reasoning=self.ui.reasoning,
+                on_tick=self.ui.wait_tick,
+                on_notice=self.ui.line,
+            )
+        finally:
+            self.ui.end_stream()
+
+    def _close_interrupted_turn(self, partial: str) -> None:
+        """Keep the transcript valid: every tool call needs a result."""
+        answered = set()
+        for m in reversed(self.messages):
+            if m.get("role") == "tool":
+                answered.add(m.get("tool_call_id"))
+                continue
+            if m.get("role") == "assistant":
+                for call in m.get("tool_calls") or []:
+                    if call["id"] not in answered:
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": call["id"],
+                            "content": "Interrupted by user; the call may not "
+                                       "have completed.",
+                        })
+            break
+        note = "[interrupted by user]"
+        content = f"{partial}\n{note}" if partial else note
+        self.messages.append({"role": "assistant", "content": content})
+
+    def _loop(self) -> str:
         for _ in range(MAX_TURNS):
-            msg = self.llm.chat(self.messages, self.registry.schema())
+            msg = self._chat()
 
             if not msg.tool_calls:
                 content = msg.content or ""
@@ -293,4 +349,7 @@ class Agent:
                     "content": str(result),
                 })
 
-        return "(Kri hit the turn limit without finishing.)"
+        note = "(Kri hit the turn limit without finishing.)"
+        if self.ui is not None:
+            self.ui.line(note, "yellow")
+        return note

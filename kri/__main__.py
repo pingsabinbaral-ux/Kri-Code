@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import sys
 from pathlib import Path
 
@@ -11,12 +12,14 @@ from .context import compact_in_place, estimate_tokens
 from .llm import LLM
 from .project import (
     FileTracker,
+    _run_git,
     format_todos,
     load_todos,
     save_todos,
 )
+from .prompt import COMMANDS, make_reader
 from .providers import PROVIDERS, provider_name
-from .redact import register_secret
+from .redact import redact_messages, register_secret
 from .session import Session, SessionStore
 from .state import (
     VALID_THINKING,
@@ -39,6 +42,7 @@ from .tools import (
     UseSkillTool,
     WriteFileTool,
 )
+from .ui import UI
 
 
 _DYNAMIC_PREFIXES = (PROJECT_PREFIX, STALE_PREFIX)
@@ -68,9 +72,11 @@ def _build_agent(
     registry: Registry,
     root: Path,
     tracker: FileTracker,
+    ui: UI | None = None,
 ) -> Agent:
     _ensure_system_prompt(session.messages)
-    agent = Agent(llm, registry, root=root, tracker=tracker)
+    redact_messages(session.messages, root)  # older sessions may hold secrets
+    agent = Agent(llm, registry, root=root, tracker=tracker, ui=ui)
     agent.messages = session.messages
     return agent
 
@@ -90,6 +96,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="Provider key (e.g. openai, nvidia, groq, ollama).")
     p.add_argument("--thinking", dest="thinking", choices=VALID_THINKING,
                    help="Thinking level (overrides settings.json and env).")
+    p.add_argument("--verbose", action="store_true",
+                   help="Show full tool output.")
     return p.parse_args(argv)
 
 
@@ -106,7 +114,8 @@ def main(argv: list[str] | None = None) -> None:
         state=state,
     )
 
-    root = Path.cwd()
+    root = Path.cwd().resolve()
+    ui = UI(verbose=args.verbose)
     tracker = FileTracker(root)
 
     # Keys Kri knows about are redacted wherever they turn up.
@@ -114,11 +123,11 @@ def main(argv: list[str] | None = None) -> None:
     for provider in state.providers:
         register_secret(state.api_key(provider))
 
-    registry = Registry(root=root, audit=AuditLog(root))
+    registry = Registry(root=root, audit=AuditLog(root), ui=ui)
     registry.register(ReadFileTool(root, tracker=tracker))
     registry.register(ListDirTool(root))
     registry.register(SearchTool(root))
-    registry.register(RunShellTool(root))
+    registry.register(RunShellTool(root, on_progress=ui.progress))
     registry.register(WriteFileTool(root, tracker=tracker))
     registry.register(EditFileTool(root, tracker=tracker))
     registry.register(TodoReadTool(root))
@@ -132,7 +141,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         session = store.new()
 
-    agent = _build_agent(session, LLM(cfg), registry, root, tracker)
+    agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
 
     # Subagent + skill tools. Registered after `agent` exists so the
     # subagent closure captures the current agent — rebinding `agent`
@@ -140,27 +149,31 @@ def main(argv: list[str] | None = None) -> None:
     registry.register(SubagentTool(lambda task: agent.run_subagent(task)))
     registry.register(UseSkillTool(root))
 
-    print(f"Kri Code — {cfg.provider}/{cfg.model} @ {cfg.base_url}")
+    rc, branch = _run_git(["symbolic-ref", "--short", "HEAD"], root)
+    rows = [
+        ("model", f"{cfg.provider}/{cfg.model}"),
+        ("endpoint", cfg.base_url),
+        ("cwd", str(root)),
+        ("branch", branch.strip() if rc == 0 else "(none)"),
+    ]
     if cfg.thinking_level != "off":
-        print(f"  thinking: {cfg.thinking_level}")
+        rows.append(("thinking", cfg.thinking_level))
+    ui.banner(rows)
     if resumed:
         print(
             f"Resumed session {session.id} ({len(session.messages)} msgs, "
             f"~{estimate_tokens(session.messages)} tokens). "
             "Use /new to start fresh."
         )
-    else:
-        print("New session.")
-    if not cfg.api_key:
-        print()
-        print("No API key configured — type /login to store one, or set")
-        print("KRI_API_KEY in .env, or pass --api-key on the command line.")
-    print()
-    print(
-        "Type a message. "
-        "/exit quits · /new · /compact · /todo · /login · /model · "
-        "/thinking · /status · /auto · /sessions · /resume <id>"
-    )
+    print("Type a message, or /help. Ctrl+J or a trailing \\ adds a line.")
+
+    if not cfg.api_key and cfg.provider != "ollama":
+        _onboard(state, cfg, ui)
+        register_secret(cfg.api_key)
+        agent.llm = LLM(cfg)
+
+    read = make_reader(root, lambda: [s.id for s in store.list()])
+    armed = False  # True after a Ctrl+C: the next one exits
 
     def save_if_content() -> None:
         nonlocal session
@@ -173,120 +186,171 @@ def main(argv: list[str] | None = None) -> None:
 
     while True:
         try:
-            line = input("\n> ").strip()
-        except (EOFError, KeyboardInterrupt):
+            line = read().strip()
+        except EOFError:
             print()
             save_if_content()
             break
+        except KeyboardInterrupt:
+            if armed:
+                save_if_content()
+                break
+            armed = True
+            print("(press Ctrl+C again to exit)")
+            continue
         if not line:
             continue
+        armed = False
 
         if line in ("/exit", "/quit"):
             save_if_content()
             break
 
-        if line == "/login" or line.startswith("/login "):
-            _cmd_login(line, state, cfg)
-            refresh_llm()
-            continue
+        try:
+            if line == "/login" or line.startswith("/login "):
+                _cmd_login(line, state, cfg)
+                refresh_llm()
+                continue
 
-        if line == "/model" or line.startswith("/model "):
-            _cmd_model(line, state, cfg, agent.llm)
-            refresh_llm()
-            continue
+            if line == "/model" or line.startswith("/model "):
+                _cmd_model(line, state, cfg, agent.llm)
+                refresh_llm()
+                continue
 
-        if line == "/thinking" or line.startswith("/thinking "):
-            _cmd_thinking(line, state, cfg)
-            refresh_llm()
-            continue
+            if line == "/thinking" or line.startswith("/thinking "):
+                _cmd_thinking(line, state, cfg)
+                refresh_llm()
+                continue
 
-        if line == "/status":
-            _cmd_status(cfg, session, agent.llm)
-            continue
+            if line == "/status":
+                _cmd_status(cfg, session, agent.llm)
+                continue
 
-        if line == "/todo":
-            print(format_todos(load_todos(root)))
-            continue
+            if line == "/todo":
+                print(format_todos(load_todos(root)))
+                continue
 
-        if line == "/todo clear":
-            save_todos(root, [])
-            print("(todos cleared)")
-            continue
+            if line == "/todo clear":
+                save_todos(root, [])
+                print("(todos cleared)")
+                continue
 
-        if line == "/compact":
-            before = estimate_tokens(agent.messages)
-            did = compact_in_place(agent.messages)
-            after = estimate_tokens(agent.messages)
-            if did:
-                print(f"(compacted: {before} -> {after} tokens, "
-                      f"{len(agent.messages)} msgs)")
+            if line == "/compact":
+                before = estimate_tokens(agent.messages)
+                did = compact_in_place(agent.messages)
+                after = estimate_tokens(agent.messages)
+                if did:
+                    print(f"(compacted: {before} -> {after} tokens, "
+                          f"{len(agent.messages)} msgs)")
+                    save_if_content()
+                else:
+                    print(f"(already compact: {before} tokens, "
+                          f"{len(agent.messages)} msgs)")
+                continue
+
+            if line in ("/new", "/reset"):
                 save_if_content()
-            else:
-                print(f"(already compact: {before} tokens, "
-                      f"{len(agent.messages)} msgs)")
-            continue
-
-        if line in ("/new", "/reset"):
-            save_if_content()
-            session = store.new()
-            agent = _build_agent(session, LLM(cfg), registry, root, tracker)
-            print("(new session — saved after the next turn)")
-            continue
-
-        if line == "/sessions":
-            sessions = store.list()
-            if not sessions:
-                print("(no saved sessions)")
+                session = store.new()
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
+                print("(new session — saved after the next turn)")
                 continue
-            for s in sessions:
-                marker = " *" if s.id == session.id else ""
-                tok = estimate_tokens(s.messages)
-                print(f"  {s.id}  {s.updated_at}  "
-                      f"{len(s.messages)} msgs  ~{tok} tok{marker}")
+
+            if line == "/sessions":
+                sessions = store.list()
+                if not sessions:
+                    print("(no saved sessions)")
+                    continue
+                for s in sessions:
+                    marker = " *" if s.id == session.id else ""
+                    tok = estimate_tokens(s.messages)
+                    print(f"  {s.id}  {s.updated_at}  "
+                          f"{len(s.messages)} msgs  ~{tok} tok{marker}")
+                continue
+
+            if line.startswith("/resume"):
+                parts = line.split(maxsplit=1)
+                if len(parts) < 2:
+                    print("Usage: /resume <session-id>")
+                    continue
+                target = store.find(parts[1].strip())
+                if target is None:
+                    print(f"No session matching '{parts[1].strip()}'.")
+                    continue
+                save_if_content()
+                session = target
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui)
+                print(f"(resumed {session.id} — {len(session.messages)} msgs, "
+                      f"~{estimate_tokens(session.messages)} tokens)")
+                continue
+
+            if line == "/auto":
+                registry.auto_approve = not registry.auto_approve
+                state_str = "ON" if registry.auto_approve else "OFF"
+                print(f"(approval prompts are now {state_str})")
+                continue
+        except KeyboardInterrupt:
+            print("\n(cancelled)")
+            armed = True
             continue
 
-        if line.startswith("/resume"):
-            parts = line.split(maxsplit=1)
-            if len(parts) < 2:
-                print("Usage: /resume <session-id>")
-                continue
-            target = store.find(parts[1].strip())
-            if target is None:
-                print(f"No session matching '{parts[1].strip()}'.")
-                continue
-            save_if_content()
-            session = target
-            agent = _build_agent(session, LLM(cfg), registry, root, tracker)
-            print(f"(resumed {session.id} — {len(session.messages)} msgs, "
-                  f"~{estimate_tokens(session.messages)} tokens)")
+        if line == "/help":
+            for name, about in COMMANDS.items():
+                print(f"  {name:<11}{about}")
             continue
 
-        if line == "/auto":
-            registry.auto_approve = not registry.auto_approve
-            state_str = "ON" if registry.auto_approve else "OFF"
-            print(f"(approval prompts are now {state_str})")
+        if line == "/verbose":
+            ui.verbose = not ui.verbose
+            print(f"(full tool output is now {'ON' if ui.verbose else 'OFF'})")
             continue
 
         if line.startswith("/"):
-            print(f"Unknown command: {line}")
+            print(f"Unknown command: {line}  (try /help)")
             continue
 
         print()
         try:
-            reply = agent.run(line)
+            agent.run(line)
+        except KeyboardInterrupt:
+            ui.line("(cancelled)", "yellow")
+            armed = True
         except Exception as e:
-            err = str(e).lower()
-            if any(k in err for k in ("401", "unauthorized", "invalid_api_key",
-                                       "authentication")):
-                print(f"Auth error from provider: {e}")
-                print("Try /login to update your API key, or check --api-key / .env.")
-            elif "429" in err or "rate" in err:
-                print(f"Rate limited: {e}")
-            else:
-                print(f"Error: {e}")
-            continue
-        print(reply)
+            ui.error(_explain(e, cfg))
         save_if_content()
+
+
+def _explain(e: Exception, cfg: Config) -> str:
+    """Turn a provider error into something the user can act on."""
+    kind = type(e).__name__
+    text = str(e).lower()
+    if kind == "APITimeoutError" or "timed out" in text:
+        return (f"{cfg.model} timed out. Try again, or pick another model "
+                "with /model.")
+    if kind == "AuthenticationError" or any(
+        k in text for k in ("401", "unauthorized", "invalid_api_key")
+    ):
+        return (f"Auth error from {cfg.provider}: {e}\nRun /login, or check "
+                "--api-key, ~/.kri/auth.json and your .env file.")
+    if kind == "APIConnectionError":
+        return (f"Could not reach {cfg.base_url}. Check your network and the "
+                "base URL (KRI_BASE_URL or --base-url).")
+    if kind == "NotFoundError":
+        return f"Not found: {e}\nThe model may not exist; see /model."
+    if kind == "RateLimitError" or "429" in text:
+        return f"Rate limited: {e}\nWait a moment, or switch with /model."
+    return f"Error ({kind}): {e}"
+
+
+def _onboard(state: State, cfg: Config, ui: UI) -> None:
+    ui.line()
+    ui.line("No API key configured yet.", "yellow")
+    ui.line("Use /login, set KRI_API_KEY in .env, or pass --api-key.")
+    if not sys.stdin.isatty():
+        return
+    try:
+        if input("Set one up now? [Y/n]: ").strip().lower() in ("", "y", "yes"):
+            _cmd_login("/login", state, cfg)
+    except (EOFError, KeyboardInterrupt):
+        print()
 
 
 def _cmd_login(line: str, state: State, cfg: Config) -> None:
@@ -320,7 +384,8 @@ def _cmd_login(line: str, state: State, cfg: Config) -> None:
             print("(cancelled)")
             return
 
-    key = input("API key: ").strip()
+    prompt = "API key (hidden): "
+    key = (getpass.getpass(prompt) if sys.stdin.isatty() else input(prompt)).strip()
     if not key:
         print("(cancelled)")
         return

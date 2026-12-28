@@ -4,7 +4,9 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 from .audit import LOGS_DIR, AuditLog
@@ -18,6 +20,7 @@ from .project import (
 )
 from .redact import MARKER, is_secret_file, redact
 from .skills import load_skills
+from .ui import flush_typeahead, safe
 
 
 def platform_hint() -> str:
@@ -65,6 +68,10 @@ class Tool:
     def preview(self, args: dict) -> str:
         parts = ", ".join(f"{k}={v!r}" for k, v in args.items())
         return f"{self.name}({parts})"
+
+    def change(self, args: dict) -> tuple[str, str, str] | None:
+        """(path, before, after) for tools that edit a file, else None."""
+        return None
 
     def run(self, **kwargs) -> str:
         raise NotImplementedError
@@ -291,6 +298,7 @@ class SearchTool(Tool):
     def _rg(self, target: Path, query: str, glob: str | None) -> str:
         cmd = [
             "rg", "--line-number", "--no-heading", "--color=never",
+            "--with-filename",
             "--max-count", str(self.MAX_MATCHES),
         ]
         for d in _SKIP_DIRS - {".git"}:
@@ -298,7 +306,8 @@ class SearchTool(Tool):
         cmd += ["--glob", "!*.egg-info"]
         if glob:
             cmd += ["--glob", glob]
-        cmd += [query, str(target)]
+        rel_target = target.relative_to(self.root).as_posix()
+        cmd += ["-e", query, "--", rel_target]
 
         try:
             proc = subprocess.run(
@@ -313,7 +322,10 @@ class SearchTool(Tool):
         if proc.returncode == 2 and proc.stderr:
             return f"Error: rg failed: {proc.stderr.strip()[:500]}"
 
-        out = (proc.stdout or "").strip()
+        out = "\n".join(
+            line for line in (proc.stdout or "").splitlines()
+            if not is_secret_file(Path(line.split(":", 1)[0]).name)
+        ).strip()
         if not out:
             return "(no matches)"
 
@@ -323,10 +335,7 @@ class SearchTool(Tool):
             parts = line.split(":", 2)
             if len(parts) == 3:
                 fp, lineno, content = parts
-                try:
-                    rel = Path(fp).resolve().relative_to(self.root).as_posix()
-                except ValueError:
-                    rel = fp
+                rel = fp.replace("\\", "/").removeprefix("./")
                 lines.append(f"{rel}:{lineno}:{redact(content, self.root)[:200]}")
             else:
                 lines.append(redact(line, self.root)[:300])
@@ -383,6 +392,24 @@ class SearchTool(Tool):
         return out
 
 
+def _kill_tree(proc) -> None:
+    """Stop a command and everything it started."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True, timeout=10,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        proc.kill()
+    try:
+        proc.communicate(timeout=2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
 class RunShellTool(Tool):
     name = "run_shell"
     description = (
@@ -407,8 +434,9 @@ class RunShellTool(Tool):
 
     MAX_OUTPUT = 10_000
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, on_progress=None):
         self.root = root.resolve()
+        self.on_progress = on_progress
 
     def validate(self, args: dict) -> str | None:
         command = args.get("command", "")
@@ -441,23 +469,43 @@ class RunShellTool(Tool):
             return refusal
 
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 shell=True,
                 cwd=self.root,
-                capture_output=True,
-                timeout=timeout,
+                stdin=subprocess.DEVNULL,  # never wait for keyboard input
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=os.name != "nt",
             )
-        except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {timeout}s."
         except Exception as e:
             return f"Error: could not run command: {type(e).__name__}: {e}"
 
-        out = proc.stdout or ""
-        err = proc.stderr or ""
+        started = time.monotonic()
+        try:
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        _kill_tree(proc)
+                        return (
+                            f"Error: command timed out after {timeout}s and "
+                            "was stopped. Pass a larger 'timeout' (max 120)."
+                        )
+                    if elapsed >= 1 and self.on_progress:
+                        self.on_progress(elapsed)
+        except KeyboardInterrupt:
+            _kill_tree(proc)
+            raise
+
+        out = stdout or ""
+        err = stderr or ""
         combined = out
         if err:
             combined += ("\n" if combined else "") + err
@@ -540,6 +588,14 @@ class WriteFileTool(Tool):
             f"write_file {path}  ({len(content)} chars)\n"
             f"--- content ---\n{shown}\n--- end ---"
         )
+
+    def change(self, args: dict) -> tuple[str, str, str]:
+        path = args["path"]
+        target = self.root / path
+        before = ""
+        if target.is_file():
+            before = target.read_text(encoding="utf-8", errors="replace")
+        return path, before, args["content"]
 
     def run(self, path: str, content: str) -> str:
         target, err = _sandbox(self.root, path)
@@ -639,6 +695,11 @@ class EditFileTool(Tool):
             f"--- new ---\n{clip(new)}\n"
             f"--- end ---"
         )
+
+    def change(self, args: dict) -> tuple[str, str, str]:
+        path = args["path"]
+        before = (self.root / path).read_text(encoding="utf-8")
+        return path, before, before.replace(args["old"], args["new"], 1)
 
     def run(self, path: str, old: str, new: str) -> str:
         target, err = _sandbox(self.root, path)
@@ -826,18 +887,25 @@ class SubagentTool(Tool):
         return self._runner(task)
 
 
+MAX_REPEATS = 2
+
+
 class Registry:
     def __init__(
         self,
         root: Path | None = None,
         audit: AuditLog | None = None,
         agent_name: str = "main",
+        ui=None,
     ):
+        self.ui = ui
         self.root = root.resolve() if root is not None else None
         self.audit = audit
         self.agent_name = agent_name
         self._tools: dict[str, Tool] = {}
         self.auto_approve: bool = False
+        self._last_failed: str = ""
+        self._failures: int = 0
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -856,32 +924,64 @@ class Registry:
         ]
 
     def _approve(self, tool: Tool, args: dict) -> bool:
+        change = tool.change(args) if self.ui is not None else None
         if self.auto_approve:
+            if change:
+                self.ui.diff(change[1], change[2], change[0])
             return True
+        if self.ui is not None:
+            self.ui.end_stream()
+
+        def show(full: bool = False) -> None:
+            print("=" * 60)
+            if change:
+                path, before, after = change
+                print(safe(f"{tool.name} {path}"))
+                self.ui.diff(before, after, path, full=full)
+            else:
+                print(safe(tool.preview(args)))
+            print("=" * 60)
+
         print()
-        print("=" * 60)
-        print(tool.preview(args))
-        print("=" * 60)
-        try:
-            reply = input(
-                "Proceed? [y]es / [n]o / [a]ll (session) : "
-            ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print()
+        show()
+        view = " / [v]iew all" if change else ""
+        while True:
+            flush_typeahead()
+            try:
+                reply = input(
+                    f"Proceed? [y]es / [n]o / [a]ll (session){view} : "
+                ).strip().lower()
+            except EOFError:
+                print()
+                return False
+            if reply in {"v", "view"} and change:
+                show(full=True)
+                continue
+            if reply in {"y", "yes"}:
+                return True
+            if reply in {"a", "all"}:
+                self.auto_approve = True
+                print("(approval prompts disabled for this session)")
+                return True
             return False
-        if reply in {"y", "yes"}:
-            return True
-        if reply in {"a", "all"}:
-            self.auto_approve = True
-            print("(approval prompts disabled for this session)")
-            return True
-        return False
 
     def run(self, name: str, args: dict) -> str:
         """Run one tool call. The result is redacted and the call logged."""
         outcome, approval, result = "error", "not needed", ""
+        key = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+        nested = self.agent_name == "subagent"
+        if self.ui is not None:
+            self.ui.tool_call(name, args, nested)
         try:
-            outcome, approval, result = self._dispatch(name, args)
+            if key == self._last_failed and self._failures >= MAX_REPEATS:
+                outcome = "repeated"
+                result = (
+                    f"Error: this exact call has already failed {self._failures} "
+                    "times. It was not run again. Change the arguments, use a "
+                    "different tool, or tell the user what is blocking you."
+                )
+            else:
+                outcome, approval, result = self._dispatch(name, args)
             result = redact(str(result), self.root)
         except KeyboardInterrupt:
             outcome = "interrupted"
@@ -891,6 +991,11 @@ class Registry:
                 f"Error: '{name}' raised {type(e).__name__}: {e}", self.root
             )
         finally:
+            if outcome in ("error", "invalid", "blocked"):
+                self._failures = self._failures + 1 if key == self._last_failed else 1
+                self._last_failed = key
+            elif outcome != "repeated":
+                self._last_failed, self._failures = "", 0
             if self.audit is not None:
                 self.audit.record(
                     agent=self.agent_name,
@@ -900,6 +1005,8 @@ class Registry:
                     approval=approval,
                     result=result,
                 )
+        if self.ui is not None:
+            self.ui.tool_result(result, nested)
         return result
 
     def _dispatch(self, name: str, args: dict) -> tuple[str, str, str]:

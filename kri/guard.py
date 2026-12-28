@@ -12,6 +12,7 @@ control.
 
 from __future__ import annotations
 
+import fnmatch
 import platform
 import posixpath
 import re
@@ -33,6 +34,8 @@ _SYSTEM = {
     "halt", "poweroff", "vssadmin", "bcdedit", "format-volume", "clear-disk",
     "stop-computer", "restart-computer",
 }
+# First non-option argument of these is a pattern, not a path.
+_PATTERN_FIRST = {"grep", "egrep", "fgrep", "rg", "sed", "awk"}
 _NULL_DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "nul"}
 _HOME_VARS = re.compile(
     r"^(\$\{?home\b|\$env:|%(userprofile|homepath|homedrive|appdata|"
@@ -115,16 +118,10 @@ def _check(command: str, root: Path, windows: bool, depth: int) -> str | None:
 def _check_segment(
     op: str, words: list[str], root: Path, windows: bool, depth: int
 ) -> str | None:
-    # Every word is checked for protected and outside paths. The program
-    # itself may live outside the project (/usr/bin/python).
+    original = words
     start = 0
     while start < len(words) and re.match(r"^[A-Za-z_]\w*=", words[start]):
         start += 1
-    for i, word in enumerate(words):
-        reason = _check_path(word, root, windows, is_program=(i == start))
-        if reason:
-            return reason
-
     words = words[start:]
     while words and _program(words[0]) in _WRAPPERS | _KEYWORDS:
         wrapper, words = _program(words[0]), words[1:]
@@ -139,6 +136,21 @@ def _check_segment(
             or re.fullmatch(r"\d+[smhd]?", words[0])
         ):
             words = words[1:]
+
+    # Every word is checked for protected and outside paths. The program
+    # itself may live outside the project (/usr/bin/python).
+    command_at = len(original) - len(words)
+    pattern_at = _pattern_index(words)
+    if pattern_at is not None:
+        pattern_at += command_at
+    for i, word in enumerate(original):
+        if i == pattern_at:
+            continue
+        reason = _check_path(
+            word, root, windows, is_program=i in (start, command_at)
+        )
+        if reason:
+            return reason
     if not words:
         return None
 
@@ -201,6 +213,18 @@ def _check_segment(
     return None
 
 
+def _pattern_index(words: list[str]) -> int | None:
+    if not words or _program(words[0]) not in _PATTERN_FIRST:
+        return None
+    for word in words[1:]:
+        if re.match(r"^-[A-Za-z]*[ef]|^--(regexp|file|files)\b", word):
+            return None  # the pattern comes from an option, or there is none
+    for i, word in enumerate(words[1:], 1):
+        if not word.startswith("-"):
+            return i
+    return None
+
+
 def _check_delete_target(target: str, root: Path) -> str | None:
     clean = target.replace("\\", "/")
     while clean.startswith("./"):
@@ -239,6 +263,10 @@ def _check_path(word: str, root: Path, windows: bool, is_program: bool) -> str |
         return "access to .git/"
     if is_secret_file(parts[-1]):
         return "access to a .env file"
+    last = parts[-1]
+    if last.startswith(".") and any(c in last for c in "*?["):
+        if any(fnmatch.fnmatch(n, last) for n in (".env", ".env.local", ".git")):
+            return "wildcard that matches .env or .git"
 
     if is_program or value.lower() in _NULL_DEVICES:
         return None

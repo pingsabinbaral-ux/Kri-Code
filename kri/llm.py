@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+import queue
+import threading
+import uuid
+from types import SimpleNamespace
+
 from openai import OpenAI
 
 from .config import Config
+
+REQUEST_TIMEOUT = 120.0
+
+
+class Interrupted(KeyboardInterrupt):
+    """Ctrl+C during a model call. `partial` is the text received so far."""
+
+    def __init__(self, partial: str = ""):
+        super().__init__()
+        self.partial = partial
 
 
 def _looks_like_thinking_rejection(exc: Exception) -> bool:
@@ -19,45 +34,166 @@ def _looks_like_thinking_rejection(exc: Exception) -> bool:
     return False
 
 
+def _looks_like_stream_rejection(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "stream" in msg and any(
+        w in msg for w in ("unsupported", "not support", "unknown", "not allowed")
+    )
+
+
+class _Message:
+    """Builds one assistant message from streamed deltas."""
+
+    def __init__(self):
+        self.text: list[str] = []
+        self.calls: list[dict] = []
+        self._by_index: dict[int, dict] = {}
+
+    def add_call(self, delta) -> None:
+        index = getattr(delta, "index", None) or 0
+        call = self._by_index.get(index)
+        # Some servers reuse index 0 for every call; a new id means a new call.
+        if call is None or (delta.id and call["id"] and delta.id != call["id"]):
+            call = {"id": "", "name": "", "arguments": ""}
+            self._by_index[index] = call
+            self.calls.append(call)
+        call["id"] = delta.id or call["id"]
+        function = delta.function
+        if function is not None:
+            call["name"] = call["name"] or function.name or ""
+            call["arguments"] += function.arguments or ""
+
+    def build(self):
+        calls = [
+            SimpleNamespace(
+                id=c["id"] or f"call_{uuid.uuid4().hex[:12]}",
+                function=SimpleNamespace(name=c["name"], arguments=c["arguments"]),
+            )
+            for c in self.calls
+        ]
+        return SimpleNamespace(content="".join(self.text), tool_calls=calls or None)
+
+
 class LLM:
     def __init__(self, config: Config):
         self.config = config
         self.client = OpenAI(
             api_key=config.api_key or "missing-api-key",
             base_url=config.base_url,
+            timeout=REQUEST_TIMEOUT,
+            max_retries=1,
         )
-        # Assume the model accepts reasoning_effort until proven wrong.
+        # Assume the model accepts both until proven wrong.
         self._thinking_supported: bool = True
+        self._streaming_supported: bool = True
 
-    def chat(self, messages: list[dict], tools: list[dict]):
+    def _create(self, kwargs: dict, notify):
+        """Call the endpoint, dropping options the server rejects."""
+        while True:
+            try:
+                return self.client.chat.completions.create(**kwargs)
+            except Exception as e:
+                if "extra_body" in kwargs and _looks_like_thinking_rejection(e):
+                    self._thinking_supported = False
+                    kwargs.pop("extra_body")
+                    notify(f"(model {self.config.model} doesn't accept "
+                           "reasoning_effort; sending without it)")
+                elif kwargs.get("stream") and _looks_like_stream_rejection(e):
+                    self._streaming_supported = False
+                    kwargs["stream"] = False
+                else:
+                    raise
+
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        on_text=None,
+        on_reasoning=None,
+        on_tick=None,
+        on_notice=print,
+    ):
+        """Send the conversation and return the assistant message.
+
+        The request runs in a worker thread and this thread polls it, so
+        Ctrl+C works even while the network call is blocked (Windows).
+        """
         kwargs: dict = {
             "model": self.config.model,
             "messages": messages,
             "tools": tools,
             "tool_choice": "auto",
+            "stream": self._streaming_supported,
         }
-        want_thinking = (
-            self.config.thinking_level != "off"
-            and self._thinking_supported
-        )
-        if want_thinking:
+        if self.config.thinking_level != "off" and self._thinking_supported:
             kwargs["extra_body"] = {"reasoning_effort": self.config.thinking_level}
 
-        try:
-            resp = self.client.chat.completions.create(**kwargs)
-        except Exception as e:
-            if want_thinking and _looks_like_thinking_rejection(e):
-                self._thinking_supported = False
-                kwargs.pop("extra_body", None)
-                print(
-                    f"(model {self.config.model} doesn't accept "
-                    f"reasoning_effort; sending without it)"
-                )
-                resp = self.client.chat.completions.create(**kwargs)
-            else:
-                raise
+        events: queue.Queue = queue.Queue()
+        cancelled = threading.Event()
+        live: dict = {}
 
-        return resp.choices[0].message
+        def worker() -> None:
+            try:
+                response = self._create(kwargs, lambda m: events.put(("notice", m)))
+                live["response"] = response
+                if not kwargs["stream"]:
+                    events.put(("message", response.choices[0].message))
+                else:
+                    for chunk in response:
+                        if cancelled.is_set():
+                            break
+                        events.put(("chunk", chunk))
+                events.put(("done", None))
+            except Exception as e:
+                events.put(("error", e))
+
+        message = _Message()
+
+        def emit(text: str) -> None:
+            message.text.append(text)
+            if on_text:
+                on_text(text)
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+            while True:
+                try:
+                    kind, value = events.get(timeout=0.1)
+                except queue.Empty:
+                    if on_tick:
+                        on_tick()
+                    continue
+                if kind == "done":
+                    return message.build()
+                if kind == "error":
+                    raise value
+                if kind == "notice":
+                    on_notice(value)
+                elif kind == "message":
+                    if value.content:
+                        emit(value.content)
+                    for i, call in enumerate(value.tool_calls or []):
+                        message.add_call(SimpleNamespace(
+                            index=i, id=call.id, function=call.function))
+                elif value.choices:
+                    delta = value.choices[0].delta
+                    thought = (getattr(delta, "reasoning_content", None)
+                               or getattr(delta, "reasoning", None))
+                    if isinstance(thought, str) and thought and on_reasoning:
+                        on_reasoning(thought)
+                    if delta.content:
+                        emit(delta.content)
+                    for call in delta.tool_calls or []:
+                        message.add_call(call)
+        except KeyboardInterrupt:
+            cancelled.set()
+            close = getattr(live.get("response"), "close", None)
+            if close:
+                try:
+                    close()
+                except Exception:
+                    pass
+            raise Interrupted("".join(message.text)) from None
 
     def can_think(self) -> bool:
         """Whether reasoning_effort is currently being sent."""
