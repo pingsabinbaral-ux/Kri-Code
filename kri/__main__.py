@@ -1,7 +1,7 @@
 from pathlib import Path
 from .config import Config
 from .llm import LLM
-from .tools import Registry, ReadFileTool
+from .tools import Registry, ReadFileTool, ListDirTool, SearchTool, RunShellTool
 from .agent import Agent
 
 
@@ -11,8 +11,12 @@ def main() -> None:
         print("Set KRI_API_KEY (or OPENAI_API_KEY) first.")
         return
 
+    root = Path.cwd()
     registry = Registry()
-    registry.register(ReadFileTool(Path.cwd()))
+    registry.register(ReadFileTool(root))
+    registry.register(ListDirTool(root))
+    registry.register(SearchTool(root))
+    registry.register(RunShellTool(root))
 
     agent = Agent(LLM(cfg), registry)
 

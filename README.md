@@ -17,10 +17,10 @@ small so you can understand every line and extend it with your own tools.
 
 ## Scope
 
-Kri is built in small, readable steps. Today it ships a single tool
-(`read_file`) and an in-memory session. Shell access, search, file
-editing, permissions, and persistence are planned as incremental
-additions — each one small enough to read before it lands.
+Kri is built in small, readable steps. Today it ships four tools
+(`read_file`, `list_dir`, `search`, `run_shell`) and an in-memory
+session. File editing, permissions, and persistence are planned as
+incremental additions — each one small enough to read before it lands.
 
 ## Requirements
 
@@ -112,22 +112,80 @@ stays in the repo as the template and documentation of the knobs.
 
 ## Usage
 
-From inside any project folder, let's say our project folder has index.html file:
+Run `kri` from inside the project you want it to work on. The examples
+below use a small kayak-rental site — `app.js` and `index.html` at the
+root:
 
 ```bash
+cd path/to/harbourline-site
 kri
 ```
 
-You'll get a prompt:
+You'll get a prompt. Type a request; Kri picks a tool, runs it, feeds
+the result back to the model, and prints the reply.
+
+### Listing files
+
+```
+> list the files here
+```
+
+The model calls `list_dir` and gets back:
+
+```
+app.js
+index.html
+```
+
+Directories show a trailing `/`. Pass `depth` (up to 3) to recurse into
+subfolders — at `depth=2`, a `js/` folder would show its contents
+indented beneath it. `list_dir` skips `.git`, `node_modules`,
+`__pycache__`, `.venv`, `dist`, `build`, and `*.egg-info`, and caps
+output at ~200 entries.
+
+### Searching the codebase
+
+```
+> where is the theme toggle handled?
+```
+
+The model calls `search` and gets hits back as `file:line: match`:
+
+```
+app.js:22:  const themeBtn = $('#theme');
+app.js:23:  const isDark = () => root.dataset.theme
+app.js:34:  themeBtn.addEventListener('click', () => {
+...
+```
+
+`search` uses `rg` if it's on your PATH and falls back to a pure-Python
+walk otherwise. The skip list matches `list_dir`. Add a `glob` (e.g.
+`*.js`) to narrow the search; results are capped at ~50 matches.
+
+### Reading a file
 
 ```
 > read index.html
 ```
 
-That asks the model to call the `read_file` tool. Kri executes the
-tool, feeds the file back, and prints the model's reply.
+The model calls `read_file` and gets the file's UTF-8 contents (up to
+20,000 characters). Reads outside the project root are refused.
 
-Commands:
+### Running a shell command
+
+```
+> run git status
+```
+
+The model calls `run_shell`, which runs the command in the project root
+and returns stdout+stderr (truncated to ~10k chars). Default timeout is
+30 seconds, max 120.
+
+> **Heads up:** `run_shell` has no approval prompt or denylist yet —
+> that arrives in next step. Anything the model runs actually runs. Its
+> tool description says so, so the model knows not to assume it's safe.
+
+### Commands
 
 | Command | Does |
 |---|---|
@@ -140,7 +198,10 @@ Currently registered:
 
 | Tool | Purpose |
 |---|---|
-| `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. |
+| `read_file` | Read a UTF-8 text file from the current project. Paths are resolved relative to the current working directory; reads outside the project root are refused. Returns up to 20,000 characters. |
+| `list_dir` | List files and directories under a path (default `.`), recursive up to `depth` (default 1, max 3). Skips `.git`, `node_modules`, `__pycache__`, `.venv`, `dist`, `build`, `*.egg-info`. Capped at ~200 entries. Sandboxed to the project root. |
+| `search` | Regex search across files. Uses `rg` if on PATH, else a pure-Python walk. Returns `file:line: match`, capped at ~50 matches. Optional `glob` filter. Same skip list as `list_dir`. |
+| `run_shell` | Run a shell command in the project root. Default timeout 30s, max 120s. Output truncated to ~10k chars. **No approval prompt or denylist yet** — do not run destructive commands. |
 
 To add a tool, create a `Tool` subclass in `kri/tools.py` with a
 `name`, `description`, `parameters` (JSON Schema), and `run(**kwargs)`
@@ -157,7 +218,7 @@ kri-code/
     ├── __main__.py      CLI entry point
     ├── config.py        env-driven configuration
     ├── llm.py           thin wrapper around the chat endpoint
-    ├── tools.py         tool registry + read_file
+    ├── tools.py         tool registry + read_file, list_dir, search, run_shell
     └── agent.py         the agent loop
 ```
 
@@ -166,9 +227,13 @@ kri-code/
 - **The loop is the product.** Everything else is peripheral.
 - **Errors are strings.** Tool failures are returned to the model as
   text so it can self-correct, never as a crash.
-- **Paths are sandboxed.** `read_file` refuses to resolve outside the
-  project root.
+- **Paths are sandboxed.** `read_file`, `list_dir`, and `search` refuse
+  to resolve outside the project root.
 - **A turn cap** stops the model from looping forever.
+- **Safety travels with capability.** Right now that means output caps,
+  a shell timeout, and cwd confinement. Approval prompts and a denylist
+  for `run_shell` land with write tools in Step 3 and hardening in
+  Step 9.
 
 ## License
 
