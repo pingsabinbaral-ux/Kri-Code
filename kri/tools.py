@@ -7,6 +7,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .audit import LOGS_DIR, AuditLog
+from .guard import check_command
 from .project import (
     FileTracker,
     Todo,
@@ -14,6 +16,7 @@ from .project import (
     load_todos,
     save_todos,
 )
+from .redact import MARKER, is_secret_file, redact
 from .skills import load_skills
 
 
@@ -29,11 +32,11 @@ def platform_hint() -> str:
     if sys_name == "Darwin":
         return (
             "You are on macOS. The shell is /bin/sh (Unix). "
-            "Use ls, cat, grep, etc. /tmp exists."
+            "Use ls, cat, grep, etc."
         )
     return (
         "You are on Linux. The shell is /bin/sh (Unix). "
-        "Use ls, cat, grep, etc. /tmp exists."
+        "Use ls, cat, grep, etc."
     )
 
 
@@ -84,15 +87,29 @@ def _skipped(name: str) -> bool:
 
 
 def _protected_write_reason(root: Path, target: Path) -> str | None:
-    name = target.name
+    name = target.name.lower()
     if name == ".env" or name.startswith(".env."):
         return "Error: writes to .env files are not allowed."
     try:
         rel = target.relative_to(root)
     except ValueError:
         return "Error: target is outside the project root."
-    if ".git" in rel.parts:
+    parts = [p.lower() for p in rel.parts]
+    if ".git" in parts:
         return "Error: writes inside .git/ are not allowed."
+    if "/".join(parts[:2]) == LOGS_DIR:
+        return "Error: writes to the audit log are not allowed."
+    return None
+
+
+def _marker_reason(before: str, after: str) -> str | None:
+    """Stop a redaction placeholder from overwriting the real secret."""
+    if after.count(MARKER) > before.count(MARKER):
+        return (
+            f"Error: the new text contains '{MARKER}', which stands for a "
+            "secret you were not shown. Writing it would destroy the real "
+            "value. Use edit_file on a part of the file without the secret."
+        )
     return None
 
 
@@ -134,7 +151,7 @@ class ReadFileTool(Tool):
         if target.is_dir():
             return f"Error: '{path}' is a directory."
         try:
-            content = target.read_text(encoding="utf-8")[:20_000]
+            content = redact(target.read_text(encoding="utf-8"), self.root)[:20_000]
         except UnicodeDecodeError:
             return f"Error: '{path}' is not UTF-8 text."
         if self.tracker is not None:
@@ -310,9 +327,9 @@ class SearchTool(Tool):
                     rel = Path(fp).resolve().relative_to(self.root).as_posix()
                 except ValueError:
                     rel = fp
-                lines.append(f"{rel}:{lineno}:{content[:200]}")
+                lines.append(f"{rel}:{lineno}:{redact(content, self.root)[:200]}")
             else:
-                lines.append(line[:300])
+                lines.append(redact(line, self.root)[:300])
         if len(all_lines) > self.MAX_MATCHES:
             lines.append(f"... (truncated at {self.MAX_MATCHES} matches)")
         return "\n".join(lines)
@@ -328,6 +345,8 @@ class SearchTool(Tool):
 
         def scan_file(f: Path) -> None:
             nonlocal truncated
+            if is_secret_file(f.name):
+                return
             try:
                 with f.open("r", encoding="utf-8") as fh:
                     for i, line in enumerate(fh, 1):
@@ -336,7 +355,7 @@ class SearchTool(Tool):
                                 truncated = True
                                 return
                             rel = f.relative_to(self.root).as_posix()
-                            matches.append(f"{rel}:{i}:{line.rstrip()[:200]}")
+                            matches.append(f"{rel}:{i}:{redact(line.rstrip(), self.root)[:200]}")
             except (UnicodeDecodeError, PermissionError, OSError):
                 return
 
@@ -369,9 +388,9 @@ class RunShellTool(Tool):
     description = (
         "Run a shell command in the project root and return stdout+stderr. "
         "Default timeout 30s, max 120s. Output is truncated to ~10k chars. "
-        "The user will be prompted to approve each command. "
-        f"{platform_hint()} "
-        "NOTE: there is no denylist or sandbox yet — be careful."
+        "The user is prompted to approve commands. Destructive commands, "
+        "access to .git/ or .env, and paths outside the project are refused. "
+        f"{platform_hint()}"
     )
     parameters = {
         "type": "object",
@@ -395,7 +414,17 @@ class RunShellTool(Tool):
         command = args.get("command", "")
         if not isinstance(command, str) or not command.strip():
             return "Error: 'command' is required and must be a non-empty string."
-        return None
+        return self._refusal(command)
+
+    def _refusal(self, command: str) -> str | None:
+        reason = check_command(command, self.root)
+        if reason is None:
+            return None
+        return (
+            f"Error: refused by the shell denylist: {reason}. The command "
+            "was not run. Do not try to work around this; tell the user "
+            "if the step is really needed so they can run it themselves."
+        )
 
     def preview(self, args: dict) -> str:
         return f"run_shell: {args.get('command', '?')}"
@@ -406,6 +435,10 @@ class RunShellTool(Tool):
         except (TypeError, ValueError):
             timeout = 30
         timeout = max(1, min(timeout, 120))
+
+        refusal = self._refusal(command)
+        if refusal:
+            return refusal
 
         try:
             proc = subprocess.run(
@@ -428,7 +461,7 @@ class RunShellTool(Tool):
         combined = out
         if err:
             combined += ("\n" if combined else "") + err
-        combined = combined.strip()
+        combined = redact(combined.strip(), self.root)
 
         if not combined:
             combined = f"(no output, exit code {proc.returncode})"
@@ -489,7 +522,13 @@ class WriteFileTool(Tool):
             return f"Error: refusing to overwrite binary file '{path}'."
         if "\x00" in content:
             return "Error: refusing to write content containing a null byte."
-        return None
+        before = ""
+        if target.is_file():
+            try:
+                before = target.read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                return f"Error: could not read '{path}': {e}"
+        return _marker_reason(before, content)
 
     def preview(self, args: dict) -> str:
         path = args.get("path", "?")
@@ -582,7 +621,7 @@ class EditFileTool(Tool):
                 f"Error: 'old' string appears {count} times in '{path}'; "
                 "refusing ambiguous edit. Include more surrounding context."
             )
-        return None
+        return _marker_reason(old, new)
 
     def preview(self, args: dict) -> str:
         path = args.get("path", "?")
@@ -788,7 +827,15 @@ class SubagentTool(Tool):
 
 
 class Registry:
-    def __init__(self):
+    def __init__(
+        self,
+        root: Path | None = None,
+        audit: AuditLog | None = None,
+        agent_name: str = "main",
+    ):
+        self.root = root.resolve() if root is not None else None
+        self.audit = audit
+        self.agent_name = agent_name
         self._tools: dict[str, Tool] = {}
         self.auto_approve: bool = False
 
@@ -831,22 +878,55 @@ class Registry:
         return False
 
     def run(self, name: str, args: dict) -> str:
+        """Run one tool call. The result is redacted and the call logged."""
+        outcome, approval, result = "error", "not needed", ""
+        try:
+            outcome, approval, result = self._dispatch(name, args)
+            result = redact(str(result), self.root)
+        except KeyboardInterrupt:
+            outcome = "interrupted"
+            raise
+        except Exception as e:
+            result = redact(
+                f"Error: '{name}' raised {type(e).__name__}: {e}", self.root
+            )
+        finally:
+            if self.audit is not None:
+                self.audit.record(
+                    agent=self.agent_name,
+                    tool=name,
+                    args=args,
+                    outcome=outcome,
+                    approval=approval,
+                    result=result,
+                )
+        return result
+
+    def _dispatch(self, name: str, args: dict) -> tuple[str, str, str]:
+        """Return (outcome, approval, result)."""
         tool = self._tools.get(name)
         if tool is None:
-            return f"Error: unknown tool '{name}'."
+            return "invalid", "not needed", f"Error: unknown tool '{name}'."
         if not isinstance(args, dict):
-            return f"Error: arguments for '{name}' must be a dict."
+            return "invalid", "not needed", f"Error: arguments for '{name}' must be a dict."
 
         err = tool.validate(args)
         if err:
-            return err
+            outcome = "blocked" if err.startswith("Error: refused") else "invalid"
+            return outcome, "not asked", err
 
-        if tool.requires_approval and not self._approve(tool, args):
-            return "Permission denied by user. No changes were made."
+        approval = "not needed"
+        if tool.requires_approval:
+            approval = "auto" if self.auto_approve else "user"
+            if not self._approve(tool, args):
+                return (
+                    "denied", "user",
+                    "Permission denied by user. No changes were made.",
+                )
 
         try:
-            return tool.run(**args)
+            result = str(tool.run(**args))
         except TypeError as e:
-            return f"Error: bad arguments for '{name}': {e}"
-        except Exception as e:
-            return f"Error: '{name}' raised {type(e).__name__}: {e}"
+            return "error", approval, f"Error: bad arguments for '{name}': {e}"
+        outcome = "error" if result.startswith("Error:") else "ran"
+        return outcome, approval, result

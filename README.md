@@ -543,8 +543,9 @@ the project root are refused.
 ```
 
 `run_shell` runs the command in the project root. Default timeout 30s,
-max 120s. Output truncated to ~10k chars. Prompts for approval. There
-is **no denylist or sandbox yet** — that lands in Step 9.
+max 120s. Output truncated to ~10k chars. Prompts for approval.
+Destructive commands are refused before the prompt (see Design notes).
+There is no OS-level sandbox.
 
 ### Commands
 
@@ -573,7 +574,7 @@ is **no denylist or sandbox yet** — that lands in Step 9.
 | `read_file` | Read UTF-8 text from the project. Sandboxed. Tracks reads for stale detection. | no |
 | `list_dir` | List files/dirs under a path. Skips `.git`, `.kri`, common build dirs. | no |
 | `search` | Regex search via `rg` or Python walk. | no |
-| `run_shell` | Run shell command in project root. | **yes** |
+| `run_shell` | Run shell command in project root. Denylisted commands are refused. | **yes** |
 | `write_file` | Create or overwrite a file. Refuses `.env*`, `.git/**`, binaries. | **yes** |
 | `edit_file` | Exact-match string replace. `old` must be unique. | **yes** |
 | `todo_read` | Read current task todo list. | no |
@@ -604,6 +605,9 @@ kri-code/
     ├── session.py       session persistence (project-local .kri/sessions)
     ├── context.py       token estimation + context compaction
     ├── tools.py         tool registry + 10 tools
+    ├── guard.py         shell command denylist
+    ├── redact.py        secret redaction
+    ├── audit.py         tool-call audit log
     └── agent.py         the agent loop + context slot management
 ```
 
@@ -620,8 +624,17 @@ kri-code/
 - **Paths are sandboxed.** Every tool that touches the filesystem
   resolves relative to the project root and refuses to escape it.
 - **Safety travels with capability.** Write tools ship with a
-  permission gate and protected-file checks. `run_shell` now has the
-  same gate; a denylist and secret redaction land in Step 9.
+  permission gate and protected-file checks. `run_shell` has the
+  same gate, plus a denylist.
+- **The denylist is a guardrail, not a sandbox.** It refuses recursive
+  deletes of the root or outside it, `del /s`, disk and system commands,
+  elevation, git history rewrites, `.git/`, `.env` and paths outside the
+  project, even under `/auto`. It cannot see what a script does, and it
+  sometimes refuses a harmless argument that starts with `/`.
+- **Secrets are redacted from tool output** before the model sees it:
+  `.env` values, stored API keys and common key shapes. Best effort only.
+  Sessions saved by earlier versions are not rewritten.
+- **Every tool call is logged** to `.kri/logs/audit-YYYYMMDD.jsonl`.
 - **A turn cap** stops the model from looping forever.
 - **Validation before prompting.** `Registry.run` calls `validate()`
   first, so users are never asked to approve an obviously-bad call.

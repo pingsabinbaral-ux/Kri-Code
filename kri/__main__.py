@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .agent import Agent, PROJECT_PREFIX, STALE_PREFIX, SYSTEM_PROMPT
+from .audit import AuditLog
 from .config import Config, build_config
 from .context import compact_in_place, estimate_tokens
 from .llm import LLM
@@ -15,6 +16,7 @@ from .project import (
     save_todos,
 )
 from .providers import PROVIDERS, provider_name
+from .redact import register_secret
 from .session import Session, SessionStore
 from .state import (
     VALID_THINKING,
@@ -107,7 +109,12 @@ def main(argv: list[str] | None = None) -> None:
     root = Path.cwd()
     tracker = FileTracker(root)
 
-    registry = Registry()
+    # Keys Kri knows about are redacted wherever they turn up.
+    register_secret(cfg.api_key)
+    for provider in state.providers:
+        register_secret(state.api_key(provider))
+
+    registry = Registry(root=root, audit=AuditLog(root))
     registry.register(ReadFileTool(root, tracker=tracker))
     registry.register(ListDirTool(root))
     registry.register(SearchTool(root))
@@ -161,6 +168,7 @@ def main(argv: list[str] | None = None) -> None:
             session = store.save(session)
 
     def refresh_llm() -> None:
+        register_secret(cfg.api_key)
         agent.llm = LLM(cfg)
 
     while True:

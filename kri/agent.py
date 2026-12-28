@@ -4,6 +4,7 @@ from pathlib import Path
 from .context import compact_in_place, estimate_tokens, over_threshold
 from .llm import LLM
 from .project import FileTracker, format_todos, git_context, load_todos
+from .redact import redact
 from .skills import format_skill_list, load_skills
 from .tools import (
     ListDirTool,
@@ -127,7 +128,7 @@ class Agent:
         if parts:
             project_msg = {
                 "role": "system",
-                "content": PROJECT_PREFIX + "\n" + "\n".join(parts),
+                "content": redact(PROJECT_PREFIX + "\n" + "\n".join(parts), self.root),
             }
 
         stale_msg = None
@@ -185,7 +186,9 @@ class Agent:
         if self.root is None:
             return "Error: no project root; cannot run a subagent."
 
-        sub_registry = Registry()
+        sub_registry = Registry(
+            root=self.root, audit=self.registry.audit, agent_name="subagent"
+        )
         sub_registry.register(ReadFileTool(self.root))
         sub_registry.register(ListDirTool(self.root))
         sub_registry.register(SearchTool(self.root))
@@ -203,7 +206,7 @@ class Agent:
 
             if not msg.tool_calls:
                 content = msg.content or ""
-                return content or "(subagent returned no text)"
+                return redact(content, self.root) or "(subagent returned no text)"
 
             messages.append({
                 "role": "assistant",
