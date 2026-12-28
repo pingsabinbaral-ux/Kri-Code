@@ -14,6 +14,7 @@ from .project import (
     load_todos,
     save_todos,
 )
+from .skills import load_skills
 
 
 def platform_hint() -> str:
@@ -706,6 +707,84 @@ class TodoWriteTool(Tool):
         if not objs:
             return "Cleared todos."
         return f"Saved {len(objs)} todos."
+
+
+class UseSkillTool(Tool):
+    name = "use_skill"
+    description = (
+        "Load a skill's instructions. Skills are listed in [Project context] "
+        "under [Available skills]. The result is the skill's full instruction "
+        "text — follow it as you would a system prompt. Call this once per "
+        "skill per task."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "Skill name from the [Available skills] list.",
+            },
+        },
+        "required": ["name"],
+    }
+    requires_approval = False  # just loads text
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    def validate(self, args: dict) -> str | None:
+        name = args.get("name", "")
+        if not isinstance(name, str) or not name.strip():
+            return "Error: 'name' is required and must be a non-empty string."
+        return None
+
+    def run(self, name: str) -> str:
+        skills = load_skills(self.root)
+        sk = skills.get(name)
+        if sk is None:
+            available = ", ".join(sorted(skills)) if skills else "(none)"
+            return f"Error: no skill named '{name}'. Available: {available}."
+        return sk.body
+
+
+class SubagentTool(Tool):
+    name = "ask_subagent"
+    description = (
+        "Spawn a scoped subagent to answer a question or explore part of "
+        "the codebase. The subagent runs in its own message context with "
+        "read-only tools (read_file, list_dir, search) and returns only its "
+        "final reply. Use it for 'what does X do?' questions or to explore "
+        "a subtree without cluttering the main conversation."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "task": {
+                "type": "string",
+                "description": "The scoped task or question for the subagent.",
+            },
+        },
+        "required": ["task"],
+    }
+    requires_approval = False  # subagent is read-only by construction
+
+    def __init__(self, runner):
+        """`runner` is a callable: task -> str.
+
+        Injected by __main__ so the tool doesn't need a direct reference
+        to the Agent. The closure sees the current agent even after /new
+        or /resume swaps it out.
+        """
+        self._runner = runner
+
+    def validate(self, args: dict) -> str | None:
+        task = args.get("task", "")
+        if not isinstance(task, str) or not task.strip():
+            return "Error: 'task' is required and must be a non-empty string."
+        return None
+
+    def run(self, task: str) -> str:
+        return self._runner(task)
 
 
 class Registry:

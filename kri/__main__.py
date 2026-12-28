@@ -31,8 +31,10 @@ from .tools import (
     Registry,
     RunShellTool,
     SearchTool,
+    SubagentTool,
     TodoReadTool,
     TodoWriteTool,
+    UseSkillTool,
     WriteFileTool,
 )
 
@@ -124,6 +126,12 @@ def main(argv: list[str] | None = None) -> None:
         session = store.new()
 
     agent = _build_agent(session, LLM(cfg), registry, root, tracker)
+
+    # Subagent + skill tools. Registered after `agent` exists so the
+    # subagent closure captures the current agent — rebinding `agent`
+    # on /new or /resume is seen by the closure automatically.
+    registry.register(SubagentTool(lambda task: agent.run_subagent(task)))
+    registry.register(UseSkillTool(root))
 
     print(f"Kri Code — {cfg.provider}/{cfg.model} @ {cfg.base_url}")
     if cfg.thinking_level != "off":

@@ -19,16 +19,18 @@ small so you can understand every line and extend it with your own tools.
 - Persistent auth and preferences — `/login` once, then `/model` and
   `/thinking` from any folder.
 - Project awareness — git branch, todo lists, stale-read detection.
+- Skills — markdown instruction packs the model can invoke.
+- Subagents — read-only scoped exploration in a separate context.
 
 ## Scope
 
-Kri is built in small, readable steps. Today it ships eight tools
+Kri is built in small, readable steps. Today it ships ten tools
 (`read_file`, `list_dir`, `search`, `run_shell`, `write_file`,
-`edit_file`, `todo_read`, `todo_write`), a permission gate for writes
-and shell commands, persisted sessions, context compaction, persistent
-auth/settings, and project awareness. Hardening, skills, and UX polish
-are planned as incremental additions — each one small enough to read
-before it lands.
+`edit_file`, `todo_read`, `todo_write`, `use_skill`, `ask_subagent`),
+a permission gate for writes and shell commands, persisted sessions,
+context compaction, persistent auth/settings, project awareness,
+skills, and read-only subagents. Hardening and UX polish are planned as
+incremental additions — each one small enough to read before it lands.
 
 ## Requirements
 
@@ -219,8 +221,8 @@ and injects a compact summary as a system message:
 Git branch: main
 Working tree: dirty (2 changed, 1 untracked)
 Recent commits:
-  abc1234 Step 6: persistent auth, settings, and /model /thinking /login
-  def5678 Step 5: token counting and context compaction
+  abc1234 Step 7: git context and task todos
+  def5678 Step 6: persistent auth, settings, and /model /thinking /login
 ```
 
 The model sees the branch and commit state *unprompted* — if you ask
@@ -272,6 +274,96 @@ So the model doesn't rely on outdated content. The reminder disappears
 once the file is re-read (which updates the tracked mtime). Writes by
 `edit_file` and `write_file` also update the tracker, so a file the
 agent itself just modified is not falsely flagged.
+
+### Skills
+
+A **skill** is a markdown instruction pack the model can load on demand.
+Skills live in two places:
+
+- **`.kri/skills/*.md`** — project skills, committed with the repo so
+  the whole team gets them.
+- **`~/.kri/skills/*.md`** — user skills, personal and available from
+  every project.
+
+Project skills override user skills with the same name.
+
+**Format** — YAML-like frontmatter, then the body (instructions):
+
+```markdown
+---
+name: refactor
+description: Carefully refactor code without changing behavior
+---
+
+You are doing a careful refactor. Follow these steps:
+1. Read the file with read_file before editing.
+2. Make one small change at a time.
+3. Run the tests after each change.
+4. Never combine unrelated changes in one edit.
+```
+
+`description` is required — it's the one-liner the model sees in
+`[Project context]`. `name` falls back to the filename.
+
+**How the model uses it.** At the start of each turn, Kri lists the
+available skills in `[Project context]`:
+
+```
+[Project context]
+Git branch: main
+...
+[Available skills — call use_skill(name) to load]
+  - refactor: Carefully refactor code without changing behavior
+  - docs: Write clear documentation for the given module
+```
+
+When the model wants to follow a skill, it calls
+`use_skill("refactor")`, receives the skill's body as the tool result,
+and follows those instructions for the rest of the task.
+
+**Why skills beat stuffing everything into the system prompt.** Each
+skill's body only enters the transcript when it's called. An unused
+skill costs one line of context, not its full instruction text. On a
+small context budget this matters a lot.
+
+Try it:
+
+```
+> use the refactor skill to clean up the theme toggle
+```
+
+(If the model doesn't call `use_skill` on its own, tell it directly:
+"first call use_skill with name 'refactor', then follow its steps.")
+
+### Subagents
+
+`ask_subagent(task)` spawns a **scoped, read-only** agent to answer a
+question or explore part of the codebase in a separate message context.
+The subagent:
+
+- gets its own message list (nothing leaks into the main transcript)
+- has **read-only tools only** — `read_file`, `list_dir`, `search`
+- has its own short system prompt
+- is capped at **8 turns**
+- can't spawn nested subagents (depth cap + no subagent tool in its
+  registry)
+
+It returns only its final reply. The main agent sees the answer, not the
+exploration.
+
+Try it:
+
+```
+> what does the session module do? use a subagent to check.
+```
+
+The main transcript stays clean — just your question, the tool call,
+and the subagent's summary. The subagent's reads, searches, and tool
+results stay in the subagent's discarded transcript.
+
+**When to use it.** Scoped questions ("what is this function for?"),
+exploration ("find every place we use error strings"), or any task that
+would generate a lot of intermediate chatter you don't need to see.
 
 ### Persistent auth and defaults
 
@@ -338,8 +430,10 @@ there's at least one non-system message.
 project content. Explicit `read_file .kri/sessions/<id>.json` still
 works.
 
-**Tip:** add `.kri/` to your project's `.gitignore`. The session files
-contain your conversation history.
+**Tip:** add `.kri/sessions/` and `.kri/todos.json` to your project's
+`.gitignore` — they contain conversation history and your agent's
+working plan. **Do not** ignore `.kri/skills/` — project skills are
+meant to be committed and shared with your team.
 
 ### Context management
 
@@ -484,6 +578,8 @@ is **no denylist or sandbox yet** — that lands in Step 9.
 | `edit_file` | Exact-match string replace. `old` must be unique. | **yes** |
 | `todo_read` | Read current task todo list. | no |
 | `todo_write` | Replace task todo list. | no |
+| `use_skill` | Load a skill's instructions (skills listed in project context). | no |
+| `ask_subagent` | Spawn a scoped read-only subagent; returns its final reply. | no |
 
 To add a tool, create a `Tool` subclass in `kri/tools.py` with `name`,
 `description`, `parameters`, and `run(**kwargs)`, then register it in
@@ -504,15 +600,17 @@ kri-code/
     ├── providers.py     known providers (base URL, env key, fallback model)
     ├── state.py         ~/.kri/auth.json + ~/.kri/settings.json
     ├── project.py       git context, file tracker, todo storage
+    ├── skills.py        skill loading (project + user)
     ├── session.py       session persistence (project-local .kri/sessions)
     ├── context.py       token estimation + context compaction
-    ├── tools.py         tool registry + 8 tools
+    ├── tools.py         tool registry + 10 tools
     └── agent.py         the agent loop + context slot management
 ```
 
-- **Global state** lives in `~/.kri/` (auth, settings).
+- **Global state** lives in `~/.kri/` (auth, settings, user skills).
 - **Sessions** live in `.kri/sessions/` under the project root.
 - **Todos** live in `.kri/todos.json` under the project root.
+- **Project skills** live in `.kri/skills/` under the project root.
 
 ## Design notes
 
@@ -555,6 +653,18 @@ kri-code/
 - **Todo tools don't require approval.** They touch agent state
   (`.kri/todos.json`), not user code — the same class of thing as
   session files, which are also unapproved.
+- **Skills are lazy.** Each skill's full body only enters the transcript
+  when `use_skill` is called. Unused skills cost one line each in
+  `[Project context]`.
+- **Subagents are read-only by construction.** The sub-registry only
+  carries `read_file`, `list_dir`, `search` — no write tools, no shell.
+  A subagent can't modify the project, even if the model tries.
+- **Subagents don't pollute the transcript.** Each subagent has its own
+  message list that's discarded after its final reply. The main agent
+  sees only the summary.
+- **Subagent depth is capped structurally.** The sub-registry doesn't
+  include `ask_subagent`, so recursion is impossible. The `depth` field
+  on `Agent` is defense-in-depth for future changes.
 
 ## License
 

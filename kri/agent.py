@@ -4,7 +4,14 @@ from pathlib import Path
 from .context import compact_in_place, estimate_tokens, over_threshold
 from .llm import LLM
 from .project import FileTracker, format_todos, git_context, load_todos
-from .tools import Registry, platform_hint
+from .skills import format_skill_list, load_skills
+from .tools import (
+    ListDirTool,
+    ReadFileTool,
+    Registry,
+    SearchTool,
+    platform_hint,
+)
 
 
 SYSTEM_PROMPT = f"""You are Kri, a coding agent working inside the user's project.
@@ -12,7 +19,8 @@ SYSTEM_PROMPT = f"""You are Kri, a coding agent working inside the user's projec
 {platform_hint()}
 
 Use the available tools (read_file, list_dir, search, run_shell, write_file,
-edit_file, todo_read, todo_write) to inspect and modify the codebase.
+edit_file, todo_read, todo_write, use_skill, ask_subagent) to inspect and
+modify the codebase.
 
 Tool preference — pick the specialized tool over run_shell when possible:
 - Use list_dir instead of 'ls' / 'dir'.
@@ -20,6 +28,15 @@ Tool preference — pick the specialized tool over run_shell when possible:
 - Use search instead of 'grep' / 'findstr'.
 - Use run_shell only for genuine shell tasks: running tests, git commands,
   installing packages, compiling, etc.
+
+Skills:
+- Available skills are listed in [Project context]. Call use_skill(name) to
+  load a skill's instructions, then follow them.
+
+Subagents:
+- Use ask_subagent(task) for scoped questions ("what does X do?") or to
+  explore a subdirectory without cluttering the main conversation. The
+  subagent has read-only tools and returns only its final reply.
 
 Rules:
 - All paths are relative to the project root.
@@ -42,9 +59,25 @@ Rules:
 Be concise. If you don't know something, say so."""
 
 MAX_TURNS = 12
+SUBAGENT_MAX_TURNS = 8
+MAX_SUBAGENT_DEPTH = 1
 
 PROJECT_PREFIX = "[Project context]"
 STALE_PREFIX = "[Stale reads]"
+
+
+SUBAGENT_SYSTEM_PROMPT = f"""You are a scoped subagent inside the Kri Code harness.
+
+{platform_hint()}
+
+You have read-only tools: read_file, list_dir, search. Do NOT attempt to
+modify files or run shell commands — you don't have those tools.
+
+Your job: answer the task you were given, concisely. Explore as needed,
+then give a direct answer. The main agent will see only your final reply,
+so include everything relevant in it.
+
+Be concise. If you can't find what's needed, say so."""
 
 
 class Agent:
@@ -54,11 +87,13 @@ class Agent:
         registry: Registry,
         root: Path | None = None,
         tracker: FileTracker | None = None,
+        depth: int = 0,
     ):
         self.llm = llm
         self.registry = registry
         self.root = root.resolve() if root is not None else None
         self.tracker = tracker
+        self.depth = depth
         self.messages: list[dict] = [
             {"role": "system", "content": SYSTEM_PROMPT}
         ]
@@ -72,13 +107,9 @@ class Agent:
         [primary, project_ctx?, stale?, conversation...].
         """
         if self.root is None:
-            # No project root → can't produce context. Still remove old
-            # slots if any exist (e.g. resumed session from a different
-            # Agent configuration).
             self._remove_context_slots()
             return
 
-        # Build the [Project context] message.
         parts: list[str] = []
         git_ctx = git_context(self.root)
         if git_ctx:
@@ -87,6 +118,10 @@ class Agent:
         if todos:
             parts.append("[Active todos]")
             parts.append(format_todos(todos))
+        skills = load_skills(self.root)
+        if skills:
+            parts.append("[Available skills — call use_skill(name) to load]")
+            parts.append(format_skill_list(skills))
 
         project_msg = None
         if parts:
@@ -95,7 +130,6 @@ class Agent:
                 "content": PROJECT_PREFIX + "\n" + "\n".join(parts),
             }
 
-        # Build the [Stale reads] message (only when there are stale files).
         stale_msg = None
         if self.tracker is not None:
             stale = self.tracker.stale_paths()
@@ -110,7 +144,6 @@ class Agent:
                 lines.append("Re-read them before relying on their contents.")
                 stale_msg = {"role": "system", "content": "\n".join(lines)}
 
-        # Remove any existing slots, then re-insert after the primary prompt.
         self._remove_context_slots()
 
         insert_at = 1
@@ -123,7 +156,6 @@ class Agent:
     def _remove_context_slots(self) -> None:
         """Remove any [Project context] / [Stale reads] system messages."""
         to_remove: list[int] = []
-        # Skip index 0 — that's the primary system prompt.
         for i in range(1, len(self.messages)):
             m = self.messages[i]
             if m.get("role") == "system":
@@ -132,6 +164,78 @@ class Agent:
                     to_remove.append(i)
         for i in sorted(to_remove, reverse=True):
             self.messages.pop(i)
+
+    def run_subagent(self, task: str, max_turns: int = SUBAGENT_MAX_TURNS) -> str:
+        """Run a scoped task in a separate message context.
+
+        The subagent gets:
+          - its own message list (nothing leaks into the main transcript)
+          - a restricted registry (read-only tools only)
+          - its own system prompt
+          - a turn cap
+
+        Only the final text reply is returned to the caller.
+
+        Nested subagents are blocked two ways: the depth check here, and
+        the fact that the sub-registry below does not include the
+        SubagentTool. Either one alone would prevent recursion.
+        """
+        if self.depth >= MAX_SUBAGENT_DEPTH:
+            return "Error: subagent depth limit reached."
+        if self.root is None:
+            return "Error: no project root; cannot run a subagent."
+
+        sub_registry = Registry()
+        sub_registry.register(ReadFileTool(self.root))
+        sub_registry.register(ListDirTool(self.root))
+        sub_registry.register(SearchTool(self.root))
+
+        messages: list[dict] = [
+            {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": task},
+        ]
+
+        for _ in range(max_turns):
+            try:
+                msg = self.llm.chat(messages, sub_registry.schema())
+            except Exception as e:
+                return f"Error: subagent call failed: {type(e).__name__}: {e}"
+
+            if not msg.tool_calls:
+                content = msg.content or ""
+                return content or "(subagent returned no text)"
+
+            messages.append({
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": c.id,
+                        "type": "function",
+                        "function": {
+                            "name": c.function.name,
+                            "arguments": c.function.arguments,
+                        },
+                    }
+                    for c in msg.tool_calls
+                ],
+            })
+
+            for call in msg.tool_calls:
+                try:
+                    args = json.loads(call.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    result = "Error: could not parse tool arguments as JSON."
+                else:
+                    result = sub_registry.run(call.function.name, args)
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": str(result),
+                })
+
+        return f"(subagent hit the {max_turns}-turn limit without finishing)"
 
     def run(self, user_input: str) -> str:
         # Refresh project context + stale reads before anything else, so
