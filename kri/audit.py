@@ -7,6 +7,7 @@ redacted before they are written. Logging never breaks a tool call.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -20,6 +21,7 @@ class AuditLog:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self._warned = False
+        self._lock = threading.Lock()
 
     def _clean(self, value):
         # Redact BEFORE clipping, so a cut can't leave half a secret.
@@ -41,8 +43,9 @@ class AuditLog:
             path.parent.mkdir(parents=True, exist_ok=True)
             entry = {"time": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
             entry.update(self._clean(fields))
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, default=str) + "\n")
+            line = json.dumps(entry, default=str) + "\n"
+            with self._lock, path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
         except Exception as e:
             if not self._warned:
                 self._warned = True

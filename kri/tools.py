@@ -434,9 +434,10 @@ class RunShellTool(Tool):
 
     MAX_OUTPUT = 10_000
 
-    def __init__(self, root: Path, on_progress=None):
+    def __init__(self, root: Path, on_progress=None, should_stop=None):
         self.root = root.resolve()
         self.on_progress = on_progress
+        self.should_stop = should_stop  # set for agents running off-thread
 
     def validate(self, args: dict) -> str | None:
         command = args.get("command", "")
@@ -492,6 +493,9 @@ class RunShellTool(Tool):
                     break
                 except subprocess.TimeoutExpired:
                     elapsed = time.monotonic() - started
+                    if self.should_stop and self.should_stop():
+                        _kill_tree(proc)
+                        return "Error: command stopped because the agent was cancelled."
                     if elapsed >= timeout:
                         _kill_tree(proc)
                         return (
@@ -887,6 +891,130 @@ class SubagentTool(Tool):
         return self._runner(task)
 
 
+class DeployAgentsTool(Tool):
+    name = "deploy_agents"
+
+    def __init__(self, runner, top_level: bool):
+        """`runner` is a callable: (agents, wait) -> str."""
+        self._runner = runner
+        item = {
+            "role": {"type": "string", "description": "Short role, e.g. 'testing'."},
+            "task": {"type": "string", "description": (
+                "Self-contained task. The agent sees nothing else of this "
+                "conversation.")},
+        }
+        if top_level:
+            self.description = (
+                "Deploy independent agents that run at the same time, each with "
+                "its own context. Use it only when a task has separate parts; "
+                "do simple work yourself. Agents are read-only unless you give "
+                "write_files or allow_shell (the user still approves each "
+                "action). Never give two agents the same file."
+            )
+            item["write_files"] = {
+                "type": "array", "items": {"type": "string"},
+                "description": "Files this agent alone may create or edit.",
+            }
+            item["allow_shell"] = {
+                "type": "boolean", "description": "Let it run shell commands.",
+            }
+        else:
+            self.description = (
+                "Deploy read-only subagents that run at the same time. Use it "
+                "only when your task has clearly separate parts."
+            )
+        self.parameters = {
+            "type": "object",
+            "properties": {
+                "agents": {"type": "array", "items": {
+                    "type": "object", "properties": item,
+                    "required": ["role", "task"]}},
+                "wait": {"type": "boolean", "description": (
+                    "Default true: return all reports. False: return at once, "
+                    "then use wait_agents and cancel_agents.")},
+            },
+            "required": ["agents"],
+        }
+
+    def validate(self, args: dict) -> str | None:
+        agents = args.get("agents")
+        if not isinstance(agents, list) or not agents or not all(
+            isinstance(a, dict) for a in agents
+        ):
+            return "Error: 'agents' must be a non-empty list of {role, task}."
+        return None
+
+    def run(self, agents: list, wait: bool = True) -> str:
+        return self._runner(agents, wait not in (False, "false", "False"))
+
+
+class _AgentIdsTool(Tool):
+    parameters = {
+        "type": "object",
+        "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+    }
+
+    def __init__(self, runner):
+        self._runner = runner
+
+    def run(self, ids: list | None = None) -> str:
+        return self._runner(ids or [])
+
+
+class WaitAgentsTool(_AgentIdsTool):
+    name = "wait_agents"
+    description = (
+        "Wait until at least one of your running agents finishes and return "
+        "the finished reports. Omit ids for all of yours."
+    )
+
+
+class CancelAgentsTool(_AgentIdsTool):
+    name = "cancel_agents"
+    description = "Stop agents you started whose results you no longer need."
+
+
+class PostMessageTool(Tool):
+    name = "post_message"
+    description = (
+        "Post a short note on the message board for the other agents. Use it "
+        "for findings that change someone else's work. Do not wait for replies."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "message": {"type": "string"},
+            "to": {"type": "string", "description": (
+                "'all' (default), 'orchestrator', or an agent such as AGENT-2.")},
+        },
+        "required": ["message"],
+    }
+
+    def __init__(self, runner):
+        self._runner = runner
+
+    def validate(self, args: dict) -> str | None:
+        message = args.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return "Error: 'message' must be a non-empty string."
+        return None
+
+    def run(self, message: str, to: str = "all") -> str:
+        return self._runner(str(to or "all"), message)
+
+
+class ReadBoardTool(Tool):
+    name = "read_board"
+    description = "Read the message board posts you can see."
+    parameters = {"type": "object", "properties": {}}
+
+    def __init__(self, runner):
+        self._runner = runner
+
+    def run(self) -> str:
+        return self._runner()
+
+
 MAX_REPEATS = 2
 
 
@@ -898,7 +1026,10 @@ class Registry:
         agent_name: str = "main",
         ui=None,
         depth: int = 0,
+        approver=None,
     ):
+        self.approver = approver      # off-thread agents ask through this
+        self.write_owner = None       # callable(path) -> owning agent id
         self.ui = ui
         self.depth = depth
         self.root = root.resolve() if root is not None else None
@@ -911,6 +1042,9 @@ class Registry:
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
+
+    def unregister(self, name: str) -> None:
+        self._tools.pop(name, None)
 
     def schema(self) -> list[dict]:
         return [
@@ -926,6 +1060,17 @@ class Registry:
         ]
 
     def _approve(self, tool: Tool, args: dict) -> bool:
+        if self.approver is not None:
+            return self.approver(tool, args)
+        if self.ui is None:
+            return self._ask(tool, args)
+        self.ui.hold(True)  # keep agent messages out of the prompt
+        try:
+            return self._ask(tool, args)
+        finally:
+            self.ui.hold(False)
+
+    def _ask(self, tool: Tool, args: dict) -> bool:
         change = tool.change(args) if self.ui is not None else None
         if self.auto_approve:
             if change:
@@ -934,15 +1079,22 @@ class Registry:
         if self.ui is not None:
             self.ui.end_stream()
 
+        rule = "=" * 60
+        if self.ui is not None:
+            rule = self.ui.paint("yellow", rule)
+
         def show(full: bool = False) -> None:
-            print("=" * 60)
+            print(rule)
             if change:
                 path, before, after = change
                 print(safe(f"{tool.name} {path}"))
                 self.ui.diff(before, after, path, full=full)
+            elif self.ui is not None and tool.name == "run_shell":
+                print("run_shell:")
+                print("  $ " + self.ui.command(str(args.get("command", ""))))
             else:
                 print(safe(tool.preview(args)))
-            print("=" * 60)
+            print(rule)
 
         print()
         show()
@@ -1008,7 +1160,7 @@ class Registry:
                     result=result,
                 )
         if self.ui is not None:
-            self.ui.tool_result(result, nested)
+            self.ui.tool_result(result, nested, name, args)
         return result
 
     def _dispatch(self, name: str, args: dict) -> tuple[str, str, str]:
@@ -1018,6 +1170,13 @@ class Registry:
             return "invalid", "not needed", f"Error: unknown tool '{name}'."
         if not isinstance(args, dict):
             return "invalid", "not needed", f"Error: arguments for '{name}' must be a dict."
+
+        if self.write_owner and name in ("write_file", "edit_file"):
+            owner = self.write_owner(str(args.get("path", "")))
+            if owner:
+                return ("invalid", "not asked",
+                        f"Error: agent {owner} owns that file while it runs. "
+                        "Wait for it or cancel it first.")
 
         err = tool.validate(args)
         if err:

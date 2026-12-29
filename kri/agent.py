@@ -1,18 +1,22 @@
 import json
 from pathlib import Path
 
-from .context import compact_in_place, estimate_tokens, over_threshold
+from .context import (
+    compact_in_place,
+    context_limit,
+    estimate_tokens,
+    fit_to_budget,
+    over_threshold,
+    window_budget,
+)
 from .limits import Limits, env_int
 from .llm import LLM
 from .project import FileTracker, format_todos, git_context, load_todos
 from .redact import redact
 from .skills import format_skill_list, load_skills
+from .swarm import Coordinator
 from .tools import (
-    ListDirTool,
-    ReadFileTool,
     Registry,
-    SearchTool,
-    SubagentTool,
     platform_hint,
 )
 
@@ -62,25 +66,20 @@ Rules:
 Be concise. If you don't know something, say so."""
 
 MAX_TURNS = 100
-SUBAGENT_MAX_TURNS = 25
 
 PROJECT_PREFIX = "[Project context]"
 STALE_PREFIX = "[Stale reads]"
 
 
-SUBAGENT_SYSTEM_PROMPT = f"""You are a scoped subagent inside the Kri Code harness.
-
-{platform_hint()}
-
-You have read-only tools: read_file, list_dir, search. Do NOT attempt to
-modify files or run shell commands — you don't have those tools. If you also
-have ask_subagent, use it only to split off a clearly separate part.
-
-Your job: answer the task you were given, concisely. Explore as needed,
-then give a direct answer. The main agent will see only your final reply,
-so include everything relevant in it.
-
-Be concise. If you can't find what's needed, say so."""
+SWARM_PREFIX = "[Swarm mode]"
+SWARM_NOTE = SWARM_PREFIX + """
+You are the orchestrator. For a task with separate parts, plan the split and
+call deploy_agents; agents run in parallel and may use their own subagents.
+Agents can message each other on a board; tell them in their tasks when to
+share findings.
+Handle simple requests yourself without agents. When reports come back, check
+them against each other, verify contradictions in the code, and then give one
+final answer. Do not repeat the reports verbatim."""
 
 
 class Agent:
@@ -93,9 +92,10 @@ class Agent:
         depth: int = 0,
         ui=None,
         limits: Limits | None = None,
+        coordinator: Coordinator | None = None,
     ):
-        self.limits = limits or Limits()
-        self._spawned = 0
+        self.coordinator = coordinator or Coordinator(root, limits, ui=ui)
+        self.swarm_mode = False
         self.ui = ui
         self.llm = llm
         self.registry = registry
@@ -117,6 +117,7 @@ class Agent:
         if self.root is None:
             self._remove_context_slots()
             return
+
 
         parts: list[str] = []
         git_ctx = git_context(self.root)
@@ -155,6 +156,9 @@ class Agent:
         self._remove_context_slots()
 
         insert_at = 1
+        if self.swarm_mode:
+            self.messages.insert(insert_at, {"role": "system", "content": SWARM_NOTE})
+            insert_at += 1
         if project_msg:
             self.messages.insert(insert_at, project_msg)
             insert_at += 1
@@ -168,101 +172,20 @@ class Agent:
             m = self.messages[i]
             if m.get("role") == "system":
                 c = str(m.get("content", ""))
-                if c.startswith(PROJECT_PREFIX) or c.startswith(STALE_PREFIX):
+                if c.startswith((PROJECT_PREFIX, STALE_PREFIX, SWARM_PREFIX)):
                     to_remove.append(i)
         for i in sorted(to_remove, reverse=True):
             self.messages.pop(i)
 
     def run_subagent(self, task: str, depth: int = 1) -> str:
-        """Run a scoped task in a separate message context.
-
-        The subagent gets its own message list, its own system prompt, a
-        turn cap and read-only tools. Only its final reply is returned.
-
-        `depth` is 1 for a subagent of the main agent. A subagent below the
-        depth limit also gets `ask_subagent`, so it can delegate further.
-        `limits.max_agents` bounds the total per user request, which stops
-        a tree of agents from multiplying without end.
-        """
-        if depth > self.limits.depth:
-            return "Error: subagent depth limit reached."
-        if self.root is None:
-            return "Error: no project root; cannot run a subagent."
-        if self._spawned >= self.limits.max_agents:
-            return (
-                f"Error: the limit of {self.limits.max_agents} subagents for "
-                "this request is used up. Continue without another one."
-            )
-        self._spawned += 1
-
-        sub_registry = Registry(
-            root=self.root, audit=self.registry.audit,
-            agent_name=f"subagent{depth}", ui=self.ui, depth=depth,
-        )
-        sub_registry.register(ReadFileTool(self.root))
-        sub_registry.register(ListDirTool(self.root))
-        sub_registry.register(SearchTool(self.root))
-        if depth < self.limits.depth:
-            sub_registry.register(SubagentTool(
-                lambda subtask: self.run_subagent(subtask, depth + 1)
-            ))
-        max_turns = env_int("KRI_SUBAGENT_TURNS", SUBAGENT_MAX_TURNS)
-
-        messages: list[dict] = [
-            {"role": "system", "content": SUBAGENT_SYSTEM_PROMPT},
-            {"role": "user", "content": task},
-        ]
-
-        for _ in range(max_turns):
-            try:
-                waiting = {}
-                if self.ui is not None:
-                    self.ui.wait_start()
-                    waiting = {"on_tick": self.ui.wait_tick}
-                msg = self.llm.chat(messages, sub_registry.schema(), **waiting)
-            except Exception as e:
-                return f"Error: subagent call failed: {type(e).__name__}: {e}"
-
-            if not msg.tool_calls:
-                content = msg.content or ""
-                return redact(content, self.root) or "(subagent returned no text)"
-
-            messages.append({
-                "role": "assistant",
-                "content": msg.content or "",
-                "tool_calls": [
-                    {
-                        "id": c.id,
-                        "type": "function",
-                        "function": {
-                            "name": c.function.name,
-                            "arguments": c.function.arguments,
-                        },
-                    }
-                    for c in msg.tool_calls
-                ],
-            })
-
-            for call in msg.tool_calls:
-                try:
-                    args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError:
-                    result = "Error: could not parse tool arguments as JSON."
-                else:
-                    result = sub_registry.run(call.function.name, args)
-
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": str(result),
-                })
-
-        return f"(subagent hit the {max_turns}-turn limit without finishing)"
+        """Run a scoped, read-only subagent and return only its reply."""
+        return self.coordinator.run_inline(
+            self.llm, task, depth, self.registry.audit)
 
     def run(self, user_input: str) -> str:
         # Refresh project context + stale reads before anything else, so
         # compaction sees fresh slots and the model gets current state.
-        self._spawned = 0
+        self.coordinator.begin_request()
         self._refresh_system_context()
 
         safe_input = redact(user_input, self.root)
@@ -285,18 +208,25 @@ class Agent:
         except KeyboardInterrupt as e:
             self._close_interrupted_turn(getattr(e, "partial", ""))
             raise
+        finally:
+            self.coordinator.end_request()
 
     def _chat(self):
         if self.ui is None:
             return self.llm.chat(self.messages, self.registry.schema())
         self.ui.wait_start()
+
+        def tick() -> None:
+            self.coordinator.service_approvals()
+            self.ui.wait_tick()
+
         try:
             return self.llm.chat(
                 self.messages,
                 self.registry.schema(),
                 on_text=self.ui.text,
                 on_reasoning=self.ui.reasoning,
-                on_tick=self.ui.wait_tick,
+                on_tick=tick,
                 on_notice=self.ui.line,
             )
         finally:
@@ -325,6 +255,7 @@ class Agent:
 
     def _loop(self) -> str:
         for _ in range(env_int("KRI_MAX_TURNS", MAX_TURNS)):
+            fit_to_budget(self.messages, window_budget(self.llm, context_limit()))
             msg = self._chat()
 
             if not msg.tool_calls:

@@ -162,6 +162,61 @@ def compact_in_place(
     return True
 
 
+def window_budget(llm, limit: int) -> int:
+    """`limit`, lowered to fit the model's window when it is known."""
+    probe = getattr(llm, "context_window", None)
+    window = probe() if probe else 0
+    return min(limit, int(window * 0.75)) if window else limit
+
+
+def fit_to_budget(messages: list[dict], limit: int, keep: int = 2) -> bool:
+    """Shrink one long tool-using turn in place. Returns True if changed.
+
+    `compact_in_place` drops whole old turns, which does nothing when a
+    single task has grown large. This trims old tool output first, then
+    replaces the oldest tool steps with a note that keeps what was looked
+    at and what the model concluded.
+    """
+    if estimate_tokens(messages) <= limit:
+        return False
+    tool_messages = [m for m in messages if m.get("role") == "tool"]
+    for m in tool_messages[:-keep]:
+        _truncate_msg(m, 600)
+    if estimate_tokens(messages) <= limit:
+        return True
+
+    notes: list[str] = []
+    while estimate_tokens(messages) > limit:
+        steps = [i for i, m in enumerate(messages) if m.get("tool_calls")]
+        if len(steps) <= keep:
+            break
+        start = steps[0]
+        end = start + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        said = str(messages[start].get("content") or "").strip()
+        if said:
+            notes.append(f"Noted: {said[:300]}")
+        for call in messages[start]["tool_calls"]:
+            function = call.get("function", {})
+            notes.append(f"Did: {function.get('name')} "
+                         f"{str(function.get('arguments'))[:120]}")
+        del messages[start:end]
+    if notes:
+        at = 0
+        while at < len(messages) and messages[at].get("role") == "system":
+            at += 1
+        body = "\n".join(notes)[-SUMMARY_NOTE_MAX_CHARS:]
+        messages.insert(at, {
+            "role": "system",
+            "content": f"{COMPACTED_PREFIX}\nEarlier steps of this task:\n{body}",
+        })
+    if estimate_tokens(messages) > limit:
+        for m in messages:
+            _truncate_msg(m, 2000)
+    return True
+
+
 # --- Internals ------------------------------------------------------------
 
 def _is_compacted_note(m: dict) -> bool:

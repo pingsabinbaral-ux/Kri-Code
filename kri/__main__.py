@@ -2,14 +2,22 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import sys
 from pathlib import Path
 
-from .agent import Agent, MAX_TURNS, PROJECT_PREFIX, STALE_PREFIX, SYSTEM_PROMPT
+from .agent import (
+    Agent,
+    MAX_TURNS,
+    PROJECT_PREFIX,
+    STALE_PREFIX,
+    SWARM_PREFIX,
+    SYSTEM_PROMPT,
+)
 from .audit import AuditLog
 from .config import Config, build_config
 from .context import compact_in_place, context_limit, estimate_tokens
-from .limits import MAX_AGENTS, MAX_DEPTH, Limits, env_int
+from .limits import MAX_AGENTS, MAX_DEPTH, Limits, SwarmLimits, env_int
 from .llm import LLM
 from .project import (
     FileTracker,
@@ -19,9 +27,11 @@ from .project import (
     save_todos,
 )
 from .prompt import COMMANDS, make_reader
+from .models import ModelPicker, config_for, show_ref
 from .providers import PROVIDERS, provider_name
 from .redact import redact_messages, register_secret
 from .session import Session, SessionStore
+from .swarm import Coordinator
 from .state import (
     VALID_THINKING,
     State,
@@ -46,7 +56,7 @@ from .tools import (
 from .ui import UI
 
 
-_DYNAMIC_PREFIXES = (PROJECT_PREFIX, STALE_PREFIX)
+_DYNAMIC_PREFIXES = (PROJECT_PREFIX, STALE_PREFIX, SWARM_PREFIX)
 
 
 def _ensure_system_prompt(messages: list[dict]) -> None:
@@ -74,12 +84,12 @@ def _build_agent(
     root: Path,
     tracker: FileTracker,
     ui: UI | None = None,
-    limits: Limits | None = None,
+    coordinator: Coordinator | None = None,
 ) -> Agent:
     _ensure_system_prompt(session.messages)
     redact_messages(session.messages, root)  # older sessions may hold secrets
     agent = Agent(llm, registry, root=root, tracker=tracker, ui=ui,
-                  limits=limits)
+                  coordinator=coordinator)
     agent.messages = session.messages
     return agent
 
@@ -141,6 +151,10 @@ def main(argv: list[str] | None = None) -> None:
     registry.register(TodoReadTool(root))
     registry.register(TodoWriteTool(root))
 
+    coordinator = Coordinator(root, limits, SwarmLimits.from_env(), ui=ui)
+    coordinator.main_registry = registry
+    registry.write_owner = coordinator.owner_of
+
     store = SessionStore(root)
     resumed = False
     session = store.most_recent()
@@ -149,7 +163,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         session = store.new()
 
-    agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
+    agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, coordinator)
 
     # Subagent + skill tools. Registered after `agent` exists so the
     # subagent closure captures the current agent — rebinding `agent`
@@ -159,6 +173,7 @@ def main(argv: list[str] | None = None) -> None:
 
     rc, branch = _run_git(["symbolic-ref", "--short", "HEAD"], root)
     rows = [
+        ("mode", "single (/swarm for swarm mode)"),
         ("model", f"{cfg.provider}/{cfg.model}"),
         ("cwd", str(root)),
         ("branch", branch.strip() if rc == 0 else "(none)"),
@@ -179,6 +194,55 @@ def main(argv: list[str] | None = None) -> None:
         register_secret(cfg.api_key)
         agent.llm = LLM(cfg)
 
+    swarm_models: dict = {}
+
+    def set_single_mode() -> None:
+        agent.swarm_mode = False
+        for name in ("deploy_agents", "wait_agents", "cancel_agents",
+                     "post_message", "read_board"):
+            registry.unregister(name)
+        registry.register(SubagentTool(lambda task: agent.run_subagent(task)))
+        coordinator.llms = {}
+
+    def apply_mode() -> None:
+        """(Re)build what depends on the mode and the current config."""
+        if not swarm_models:
+            agent.llm = LLM(cfg)
+            set_single_mode()
+            return
+        llms = {role: LLM(config_for(ref, cfg, state))
+                for role, ref in swarm_models.items()}
+        agent.llm = llms["orchestrator"]
+        coordinator.llms = llms
+        agent.swarm_mode = True
+        registry.unregister("ask_subagent")
+        for tool in coordinator.deploy_tools(None, registry.audit):
+            registry.register(tool)
+
+    def enter_swarm() -> None:
+        previous = {k: v for k, v in swarm_models.items() if k != "orchestrator"}
+        ui.line()
+        ui.banner([("setup", "choose models; Ctrl+C to stay in the current mode")],
+                  title="KRI SWARM CONFIGURATION")
+        try:
+            chosen = ModelPicker(cfg, state).run(previous)
+        except (EOFError, KeyboardInterrupt):
+            print("\n(swarm setup cancelled)")
+            return
+        swarm_models.clear()
+        swarm_models.update(chosen)
+        apply_mode()
+        limit = coordinator.swarm
+        ui.line(f"[KRI] Swarm mode on. Orchestrator {show_ref(chosen['orchestrator'])}, "
+                f"agents {show_ref(chosen['agent'])}, "
+                f"subagents {show_ref(chosen['subagent'])}.", "magenta")
+        ui.line(f"Up to {limit.parallel} parallel agents, {limit.per_agent} subagents "
+                f"each, {limit.concurrency} working at once, depth {limits.depth}. "
+                "/single to leave.", "dim")
+
+    if os.environ.get("KRI_MODE", "").strip().lower() == "swarm":
+        enter_swarm()
+
     read = make_reader(root, lambda: [s.id for s in store.list()])
     armed = False  # True after a Ctrl+C: the next one exits
 
@@ -189,11 +253,16 @@ def main(argv: list[str] | None = None) -> None:
 
     def refresh_llm() -> None:
         register_secret(cfg.api_key)
-        agent.llm = LLM(cfg)
+        apply_mode()
+
+    def follow_model_change(before: tuple[str, str]) -> None:
+        """/model and /login also move the swarm orchestrator."""
+        if swarm_models and (cfg.provider, cfg.model) != before:
+            swarm_models["orchestrator"] = (cfg.provider, cfg.model)
 
     while True:
         try:
-            line = read().strip()
+            line = read("[swarm] > " if swarm_models else "> ").strip()
         except EOFError:
             print()
             save_if_content()
@@ -215,12 +284,16 @@ def main(argv: list[str] | None = None) -> None:
 
         try:
             if line == "/login" or line.startswith("/login "):
+                before = (cfg.provider, cfg.model)
                 _cmd_login(line, state, cfg)
+                follow_model_change(before)
                 refresh_llm()
                 continue
 
             if line == "/model" or line.startswith("/model "):
+                before = (cfg.provider, cfg.model)
                 _cmd_model(line, state, cfg, agent.llm)
+                follow_model_change(before)
                 refresh_llm()
                 continue
 
@@ -229,7 +302,28 @@ def main(argv: list[str] | None = None) -> None:
                 refresh_llm()
                 continue
 
+            if line == "/swarm":
+                enter_swarm()
+                continue
+
+            if line == "/single":
+                swarm_models.clear()
+                apply_mode()
+                ui.line("[KRI] Single-agent mode.", "magenta")
+                continue
+
             if line == "/status":
+                print(f"Mode:         {'swarm' if swarm_models else 'single'}")
+                for role, ref in swarm_models.items():
+                    print(f"  {role:<14}{show_ref(ref)}")
+                print(f"Agents:       {coordinator.active_count()} active, "
+                      f"{len(coordinator.records)} in the last run")
+                if swarm_models:
+                    limit = coordinator.swarm
+                    print(f"Swarm limits: {limit.parallel} parallel, {limit.per_agent} "
+                          f"subagents each, {limit.concurrency} at once, "
+                          f"{limit.total} total, turns {limit.agent_turns}/"
+                          f"{limit.subagent_turns}")
                 _cmd_status(cfg, session, agent.llm)
                 print(f"Limits:       context {context_limit()} tokens, "
                       f"{env_int('KRI_MAX_TURNS', MAX_TURNS)} turns, "
@@ -261,7 +355,8 @@ def main(argv: list[str] | None = None) -> None:
             if line in ("/new", "/reset"):
                 save_if_content()
                 session = store.new()
-                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, coordinator)
+                apply_mode()
                 print("(new session — saved after the next turn)")
                 continue
 
@@ -288,7 +383,8 @@ def main(argv: list[str] | None = None) -> None:
                     continue
                 save_if_content()
                 session = target
-                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, limits)
+                agent = _build_agent(session, LLM(cfg), registry, root, tracker, ui, coordinator)
+                apply_mode()
                 print(f"(resumed {session.id} — {len(session.messages)} msgs, "
                       f"~{estimate_tokens(session.messages)} tokens)")
                 continue
@@ -308,7 +404,17 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"  {name:<11}{about}")
             continue
 
+        if line == "/board":
+            posts = coordinator.board.history()
+            for post in posts:
+                ui.line(post.line(), "cyan")
+            if not posts:
+                print("(no messages on the board)")
+            continue
+
         if line == "/agents" or line.startswith("/agents "):
+            if line == "/agents":
+                ui.line(coordinator.tree(), "cyan")
             _cmd_agents(line, state, limits)
             continue
 
@@ -445,7 +551,7 @@ def _cmd_model(line: str, state: State, cfg: Config, llm: LLM) -> None:
     parts = line.split(maxsplit=1)
     arg = parts[1].strip() if len(parts) > 1 else None
 
-    if not arg:
+    if not arg or arg.isdigit() or arg.startswith("?"):
         ids, err = llm.list_models()
         if err:
             print(f"Could not list models from {cfg.base_url}: {err}")
@@ -457,13 +563,25 @@ def _cmd_model(line: str, state: State, cfg: Config, llm: LLM) -> None:
             print(f"Current model: {cfg.model}")
             print("Type /model <model-id> to switch anyway.")
             return
-        print(f"Models at {cfg.provider}:")
-        for mid in ids:
-            mark = " *" if mid == cfg.model else ""
-            print(f"  {mid}{mark}")
-        print()
-        print("Usage: /model <model-id>    |    /model @<provider>")
-        return
+        if arg and arg.isdigit():
+            if not 1 <= int(arg) <= len(ids):
+                print(f"Choose 1-{len(ids)}.")
+                return
+            arg = ids[int(arg) - 1]
+        else:
+            text = arg[1:].strip().lower() if arg else ""
+            shown = [(i, m) for i, m in enumerate(ids, 1) if text in m.lower()]
+            if not shown:
+                print(f"No model at {cfg.provider} matches '{text}'.")
+                return
+            print(f"Models at {cfg.provider} ({len(shown)} of {len(ids)}):")
+            for number, mid in shown:
+                mark = " *" if mid == cfg.model else ""
+                print(f"  {number:>4}. {mid}{mark}")
+            print()
+            print("Usage: /model <number or id>  |  /model ?<text>  "
+                  "|  /model @<provider>")
+            return
 
     if arg.startswith("@"):
         new_provider = arg[1:].strip()

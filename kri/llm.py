@@ -8,8 +8,13 @@ from types import SimpleNamespace
 from openai import OpenAI
 
 from .config import Config
+from .limits import env_int
 
 REQUEST_TIMEOUT = 120.0
+
+
+class Cancelled(Exception):
+    """An agent's request was cancelled or timed out."""
 
 
 class Interrupted(KeyboardInterrupt):
@@ -81,11 +86,35 @@ class LLM:
             api_key=config.api_key or "missing-api-key",
             base_url=config.base_url,
             timeout=REQUEST_TIMEOUT,
-            max_retries=1,
+            # Retries back off and honour Retry-After, which matters when
+            # several agents share one rate limit.
+            max_retries=env_int("KRI_MAX_RETRIES", 3),
         )
         # Assume the model accepts both until proven wrong.
         self._thinking_supported: bool = True
         self._streaming_supported: bool = True
+        self._window: int | None = None  # 0 = the endpoint doesn't say
+        self._window_lock = threading.Lock()
+
+    def context_window(self) -> int:
+        """The model's context size if the endpoint reports it, else 0."""
+        with self._window_lock:
+            if self._window is None:
+                self._window = 0
+                try:
+                    client = self.client.with_options(timeout=5.0, max_retries=0)
+                    for m in client.models.list().data:
+                        if m.id != self.config.model:
+                            continue
+                        for name in ("context_window", "context_length",
+                                     "max_context_length", "max_model_len"):
+                            value = getattr(m, name, None)
+                            if isinstance(value, int) and value > 0:
+                                self._window = value
+                                break
+                except Exception:
+                    pass
+        return self._window
 
     def _create(self, kwargs: dict, notify):
         """Call the endpoint, dropping options the server rejects."""
@@ -112,6 +141,7 @@ class LLM:
         on_reasoning=None,
         on_tick=None,
         on_notice=print,
+        should_stop=None,
     ):
         """Send the conversation and return the assistant message.
 
@@ -121,10 +151,11 @@ class LLM:
         kwargs: dict = {
             "model": self.config.model,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
             "stream": self._streaming_supported,
         }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
         if self.config.thinking_level != "off" and self._thinking_supported:
             kwargs["extra_body"] = {"reasoning_effort": self.config.thinking_level}
 
@@ -157,6 +188,10 @@ class LLM:
         try:
             threading.Thread(target=worker, daemon=True).start()
             while True:
+                reason = should_stop() if should_stop else None
+                if reason:
+                    self._abort(cancelled, live)
+                    raise Cancelled(reason)
                 try:
                     kind, value = events.get(timeout=0.1)
                 except queue.Empty:
@@ -186,14 +221,18 @@ class LLM:
                     for call in delta.tool_calls or []:
                         message.add_call(call)
         except KeyboardInterrupt:
-            cancelled.set()
-            close = getattr(live.get("response"), "close", None)
-            if close:
-                try:
-                    close()
-                except Exception:
-                    pass
+            self._abort(cancelled, live)
             raise Interrupted("".join(message.text)) from None
+
+    @staticmethod
+    def _abort(cancelled: threading.Event, live: dict) -> None:
+        cancelled.set()
+        close = getattr(live.get("response"), "close", None)
+        if close:
+            try:
+                close()
+            except Exception:
+                pass
 
     def can_think(self) -> bool:
         """Whether reasoning_effort is currently being sent."""
@@ -211,7 +250,7 @@ class LLM:
         enumerate — type the model ID manually".
         """
         try:
-            resp = self.client.models.list()
+            resp = self.client.with_options(timeout=10.0).models.list()
         except Exception as e:
             return [], f"{type(e).__name__}: {e}"
         ids: list[str] = []

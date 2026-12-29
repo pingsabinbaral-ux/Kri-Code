@@ -22,12 +22,15 @@ COMMANDS = {
     "/compact": "shrink older context",
     "/todo": "show todos; /todo clear empties them",
     "/login": "store an API key: /login [provider]",
-    "/model": "list models, or switch: /model <id> | @<provider>",
+    "/model": "list/search models, or switch: /model <number|id> | ?<text> | @<provider>",
     "/thinking": "off, low, medium or high",
-    "/status": "provider, model, key and session",
+    "/status": "mode, models, agents, key and session",
+    "/swarm": "switch to swarm mode (asks which models)",
+    "/single": "switch back to single-agent mode",
     "/auto": "toggle approval prompts for this session",
     "/verbose": "toggle full tool output (on by default)",
-    "/agents": "subagent limits: /agents max <n> | depth <n>",
+    "/agents": "agent tree and limits: /agents max <n> | depth <n>",
+    "/board": "messages the swarm agents sent each other",
 }
 
 
@@ -75,8 +78,8 @@ def complete(text: str, root: Path, session_ids=lambda: []) -> tuple[str, list[s
 
 
 def _plain_reader():
-    def read() -> str:
-        lines = [input("\n> ")]
+    def read(prompt: str = "> ") -> str:
+        lines = [input("\n" + prompt)]
         while lines[-1].endswith("\\"):
             lines[-1] = lines[-1][:-1]
             lines.append(input(". "))
@@ -137,8 +140,8 @@ def make_reader(root: Path, session_ids=lambda: []):
         print(f"(line editing unavailable: {type(e).__name__})")
         return _plain_reader()
 
-    def read() -> str:
+    def read(prompt: str = "> ") -> str:
         print()
-        return session.prompt("> ")
+        return session.prompt([("ansigreen bold", prompt)])
 
     return read

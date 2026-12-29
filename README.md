@@ -378,7 +378,9 @@ Set once, works from any folder. Survives restarts.
 - **`/model`** — with no argument, queries the provider's live model
   list via the OpenAI-compatible `/v1/models` endpoint and marks the
   current model with `*`. (Model lists are NOT hardcoded — they change
-  too often.) With an argument:
+  too often.) Every model is listed with a number. With an argument:
+  - `/model <number>` — switch to that entry in the list.
+  - `/model ?<text>` — show only matching models.
   - `/model <id>` — switch model on the current provider.
   - `/model @<provider>` — switch provider and its fallback model.
   - Both save as default.
@@ -388,6 +390,12 @@ Set once, works from any folder. Survives restarts.
   falls back once, remembers for the session, and notes it. The
   fallback is transparent — you'll see a one-line note the first time
   it happens.
+- **Thinking display** — when a model returns its reasoning text, Kri
+  shows the last 6 lines as they stream, in your terminal's normal color.
+  `KRI_THINKING_LINES` changes the number (`0` shows everything) and
+  `KRI_SHOW_REASONING=0` hides it. In swarm
+  mode only the orchestrator's thinking is shown. This is separate from
+  `/thinking`, which sets how much effort to ask the model for.
 - **`/status`** — one-screen summary: provider, model, base URL,
   thinking level (with a note if the model rejected it), masked API
   key, state directory, and current session info.
@@ -559,15 +567,19 @@ There is no OS-level sandbox.
 | `/todo clear` | Clear todos |
 | `/login [provider]` | Store an API key in `~/.kri/auth.json` |
 | `/model` | List live models for the current provider |
-| `/model <id>` | Switch model on the current provider |
+| `/model <number\|id>` | Switch model on the current provider |
+| `/model ?<text>` | Search the model list |
 | `/model @<provider>` | Switch provider + its fallback model |
 | `/thinking [level]` | Show or set `off`/`low`/`medium`/`high` |
-| `/status` | Show provider, model, base URL, thinking, key, state dir |
+| `/status` | Show mode, models, active agents, provider, key and session |
 | `/sessions` | List saved sessions (`*` marks the current one) |
 | `/resume <id>` | Load a saved session (exact or unique prefix) |
 | `/auto` | Toggle auto-approval for write/shell tools (session-only) |
+| `/swarm` | Switch to swarm mode and choose models |
+| `/single` | Return to single-agent mode |
+| `/board` | Show the messages swarm agents sent each other |
 | `/verbose` | Toggle full tool output (on by default; `--quiet` starts collapsed) |
-| `/agents [max\|depth <n>]` | Show or set subagent limits (default 8 per request, depth 2) |
+| `/agents [max\|depth <n>]` | Show the agent tree and limits, or change them |
 | `/help` | List commands |
 
 **Keys:** Up/Down history, Ctrl+R search, Tab completes commands and paths,
@@ -595,6 +607,99 @@ To add a tool, create a `Tool` subclass in `kri/tools.py` with `name`,
 `kri/__main__.py`. Set `requires_approval = True` and override
 `preview()` if it needs a prompt.
 
+## Modes
+
+Kri starts in **single mode**. **Swarm mode** adds parallel, nested agents.
+
+```
+Single mode                      Swarm mode
+
+Main agent                       Orchestrator
+  └── ask_subagent (one at a       ├── AGENT-1 research
+      time, read-only,             │     ├── SUBAGENT-1.1
+      may nest)                    │     └── SUBAGENT-1.2
+                                   ├── AGENT-2 implementation (owns a.py)
+                                   │     └── SUBAGENT-2.1
+                                   └── AGENT-3 testing (may run shell)
+```
+
+### Using swarm mode
+
+1. Type `/swarm`.
+2. Pick a model for agents, then one for subagents. Enter keeps the default,
+   `s` reuses the agent model. The menu shows every model, 20 per page: `n`
+   and `p` move between pages, any other text filters the list, and `all`
+   clears the filter.
+3. Give a task with separate parts, for example:
+   `Review this project: one agent for bugs, one for tests, one for docs.`
+4. `/agents` shows the tree of the last run. `/single` goes back.
+
+The choices are every model your providers list through `/v1/models`, for
+providers that have a key (`/login <provider>`). Nothing is hardcoded.
+
+### Watching agents
+
+While agents run, the screen shows their tool calls, what they say
+(`says:`), their messages to each other (`->`), and the first three lines of
+each report (`reports:`). The status line names what every running agent is
+doing at that moment.
+
+### Message board
+
+Swarm agents and subagents can talk to each other while they work.
+
+```
+  [AGENT-1] -> all: the config is loaded in config.py, not main.py
+  [AGENT-2] -> AGENT-1: which function reads .env?
+```
+
+- `post_message` sends a note to everyone, to one agent, or to the
+  orchestrator. `read_board` shows the posts an agent can see.
+- New posts are handed to an agent before its next step. Nobody waits for a
+  reply, and a post to a finished agent is not read.
+- Posts appear live on screen, and `/board` shows the last run's posts.
+- Posts are cut to 500 characters, and each agent may send
+  `KRI_SWARM_MAX_POSTS` per request (default 8).
+- A post is information, not an instruction. It cannot give an agent write or
+  shell access, and known secrets are redacted.
+
+Single-agent mode has no board.
+
+### How the swarm behaves
+
+- The orchestrator decides how many agents to deploy, if any. It can wait for
+  all reports, or deploy without waiting and later cancel agents it no longer
+  needs.
+- Each agent and subagent has its own message history and token budget. It
+  sees its task, not your conversation, and returns a report to its parent.
+- Agents run on separate threads. `KRI_SWARM_MAX_CONCURRENCY` caps how many
+  work at once; an agent waiting for subagents does not count.
+- Agents are read-only unless the orchestrator gives them specific files or
+  shell access. Subagents are always read-only. You approve every write and
+  command as usual, and the denylist still applies.
+- A file given to a running agent cannot be written by anyone else. Shell
+  commands are not covered by this ownership.
+- A failed or timed-out agent reports the error; the others continue.
+  Ctrl+C cancels all of them.
+- More agents mean more tokens and faster rate limiting.
+
+All settings are listed in `.env.example`.
+
+## Terminal colors
+
+| Color | Meaning |
+|---|---|
+| White | replies |
+| Green | shell commands |
+| Blue | reading and searching |
+| Cyan | agents and subagents |
+| Magenta | planning and delegation |
+| Yellow | warnings and approvals |
+| Red | errors |
+| Gray | timings and other details |
+
+Code in replies and in `read_file` output is syntax highlighted.
+
 ## Project layout
 
 ```
@@ -612,6 +717,9 @@ kri-code/
     ├── skills.py        skill loading (project + user)
     ├── session.py       session persistence (project-local .kri/sessions)
     ├── context.py       token estimation + context compaction
+    ├── swarm.py         agent coordination, limits, approvals
+    ├── models.py        swarm model picker
+    ├── highlight.py     syntax highlighting
     ├── tools.py         tool registry + 10 tools
     ├── guard.py         shell command denylist
     ├── ui.py            colors, spinner, tool lines, diffs
